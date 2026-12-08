@@ -22,7 +22,6 @@
  * \brief GPU specific API
  */
 #include <hip/hip_runtime_api.h>
-#include <hsa/hsa.h>
 #include <tvm/ffi/extra/c_env_api.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -45,14 +44,10 @@ class ROCMDeviceAPI final : public DeviceAPI {
     ffi::Any rv;
     int value = 0;
     if (name == "exist") {
-      if (hsa_init() == HSA_STATUS_SUCCESS) {
-        int count = 0;
-        auto err = hipGetDeviceCount(&count);
-        value = err == hipSuccess && device.device_id >= 0 && device.device_id < count;
-        hsa_shut_down();
-      } else {
-        value = 0;
-      }
+      // Missing devices or an incompatible driver must return false, not throw.
+      int count = 0;
+      hipError_t status = hipGetDeviceCount(&count);
+      value = status == hipSuccess && device.device_id >= 0 && device.device_id < count;
       return bool(value);
     }
     if (name == "max_threads_per_block") {

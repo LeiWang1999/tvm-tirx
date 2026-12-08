@@ -19,6 +19,9 @@ import os
 import subprocess
 import sys
 
+import pytest
+import tvm_ffi
+
 import tvm_tirx
 import tvm_tirx.testing
 
@@ -45,6 +48,30 @@ def test_check_if_device_exists():
             **os.environ,
             "CUDA_VISIBLE_DEVICES": "",
         },
+    )
+
+
+@pytest.mark.skipif(
+    not tvm_tirx.runtime.enabled("rocm"),
+    reason="Requires the ROCm runtime to be built",
+)
+@pytest.mark.parametrize("device_id", [-1, 2**31 - 1])
+def test_rocm_invalid_device_does_not_exist(device_id):
+    assert not tvm_ffi.device("rocm", device_id).exist
+
+
+@pytest.mark.skipif(
+    not tvm_tirx.runtime.enabled("rocm"),
+    reason="Requires the ROCm runtime to be built",
+)
+def test_rocm_hidden_device_does_not_exist():
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-c",
+            "import tvm_ffi; import tvm_tirx; assert not tvm_ffi.device('rocm', 0).exist",
+        ],
+        env={**os.environ, "HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": ""},
     )
 
 

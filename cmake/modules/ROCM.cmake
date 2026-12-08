@@ -39,9 +39,6 @@ if(TVM_TIRX_USE_ROCM)
   file(GLOB RUNTIME_ROCM_SRCS CONFIGURE_DEPENDS src/backend/rocm/runtime/*.cc)
 
   set(_rocm_libs ${ROCM_HIPHCC_LIBRARY})
-  if(ROCM_HSA_LIBRARY)
-    list(APPEND _rocm_libs ${ROCM_HSA_LIBRARY})
-  endif()
 
   add_library(tvm_runtime_rocm_objs OBJECT ${RUNTIME_ROCM_SRCS})
   target_link_libraries(tvm_runtime_rocm_objs PUBLIC tvm_tirx_header)
