@@ -59,6 +59,7 @@ void CodeGenC::InitFuncState(const Function& f) {
   alloc_storage_scope_.clear();
   handle_data_type_.clear();
   pointer_offset_vars_.clear();
+  let_binding_.clear();
   CodeGenSourceBase::ClearFuncState();
   ReserveKeywordsAsUnique();
 }

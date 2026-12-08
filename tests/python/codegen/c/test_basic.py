@@ -485,5 +485,21 @@ def test_decl_tensor_stack_initializer():
     np.testing.assert_array_equal(out.numpy(), [17, 23])
 
 
+def test_let_binding_state_is_function_scoped():
+    import tvm_ffi
+    from tvm_tirx import ir, target, tirx
+    from tvm_tirx.ir import prim
+
+    v = ir.Var("v", "int32")
+
+    def make_func(name, val):
+        body = prim.Let(v, ir.IntImm("int32", val), v + ir.IntImm("int32", 1))
+        return tirx.Function([], ir.SeqStmt([ir.Evaluate(body)])).with_attr("global_symbol", name)
+
+    mod = ir.IRModule({"f1": make_func("f1", 1), "f2": make_func("f2", 2)})
+    build_c = tvm_ffi.get_global_func("target.build.c")
+    build_c(mod, target.Target("c"))
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
