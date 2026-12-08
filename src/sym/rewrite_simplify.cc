@@ -26,6 +26,7 @@
 
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/expected.h>
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ir/op.h>
 #include <tvm/ir/prim/expr.h>
 #include <tvm/ir/prim/op.h>
@@ -679,6 +680,11 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::DivObj* op,
     TVM_TRY_REWRITE_IF(truncdiv(truncdiv(x, c1), c2), truncdiv(x, c1 * c2),
                        c1.Eval()->value > 0 && c2.Eval()->value > 0);
 
+    TVM_TRY_REWRITE_IF(truncdiv(truncmod(x, c1), c2), ZeroWithTypeLike(x),
+                       c1.Eval()->value > 0 && c2.Eval()->value > 0 &&
+                           c1.Eval()->value <= c2.Eval()->value &&
+                           CanProveGreaterEqual(x.Eval(), 0));
+
     TVM_TRY_REWRITE_IF(truncdiv(truncdiv(x, c1) + c2, c3), truncdiv(x + c1 * c2, c1 * c3),
                        c1.Eval()->value > 0 && c2.Eval()->value >= 0 && c3.Eval()->value > 0 &&
                            CanProveGreaterEqual(x.Eval(), 0));
@@ -1130,6 +1136,13 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::FloorModObj* 
                        c1.Eval()->value > 0 && c2.Eval()->value > 0 &&
                            c2.Eval()->value % c1.Eval()->value == 0 &&
                            CanProveEqual(floordiv(y.Eval(), c1.Eval()), 0));
+
+    TVM_TRY_REWRITE_IF(floormod(x * c1 + y * c2 + z, c3),
+                       floormod(x * floordiv(c1, c2) + y, floordiv(c3, c2)) * c2 + z,
+                       c2.Eval()->value > 0 && c3.Eval()->value > 0 &&
+                           c3.Eval()->value % c2.Eval()->value == 0 &&
+                           c1.Eval()->value % c2.Eval()->value == 0 &&
+                           CanProveEqual(floordiv(z.Eval(), c2.Eval()), 0));
 
     TVM_TRY_REWRITE_IF(floormod(x * c1 + y, c2), floormod(x * floormod(c1, c2) + y, c2),
                        c2.Eval()->value > 0 && c1.Eval()->value % c2.Eval()->value == 0);
@@ -1935,6 +1948,89 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(prim::LT ret, InplaceMode in
     TVM_TRY_RECURSIVE_REWRITE(x < c1 + y, x - y < c1);
     TVM_TRY_RECURSIVE_REWRITE(c1 + y < x, c1 < x - y);
 
+    // If (base + offset) is compared against a multiple of k, and `offset`
+    // is known to be in [0, k), then the comparison is equivalent to just
+    // comparing `base` against the multiple of k.
+    auto is_multiple_of = [&](const PrimExpr& expr, int64_t expr_gcd, int64_t factor) -> bool {
+      if (factor <= 1) return false;
+      if (expr_gcd % factor == 0) return true;
+
+      PrimExpr factor_expr = prim::MakeConst(expr.ty(), factor);
+      PrimExpr cond = floormod(expr, factor_expr) == IntImm(expr.ty(), 0);
+      if (auto match = TryMatchLiteralConstraint(cond)) {
+        if (const auto* as_int = match.value().as<IntImmObj>()) {
+          return as_int->value != 0;
+        }
+      }
+      return analyzer_->CanProve(cond);
+    };
+
+    auto eliminate_bounded_offset = [&](const PrimExpr& base, const PrimExpr& offset,
+                                        const PrimExpr& rhs) -> ffi::Optional<PrimExpr> {
+      ConstIntBound offset_bound = analyzer_->const_int_bound(offset);
+      if (offset_bound->min_value < 0) return std::nullopt;
+
+      auto base_mod = analyzer_->modular_set(base);
+      auto rhs_mod = analyzer_->modular_set(rhs);
+
+      int64_t base_gcd = std::gcd(base_mod->base, base_mod->coeff);
+      int64_t rhs_gcd = std::gcd(rhs_mod->base, rhs_mod->coeff);
+
+      int64_t common_factor = std::gcd(base_gcd, rhs_gcd);
+      int64_t factor = common_factor > 1 ? common_factor : base_gcd;
+      if (factor <= 1) return std::nullopt;
+
+      if (offset_bound->max_value >= factor) return std::nullopt;
+      if (!is_multiple_of(rhs, rhs_gcd, factor)) return std::nullopt;
+
+      return RecursiveRewrite(base < rhs, inplace_mode);
+    };
+
+    if (const auto* add = ret->a.as<prim::AddObj>()) {
+      if (auto simplified = eliminate_bounded_offset(add->a, add->b, ret->b)) {
+        return simplified.value();
+      }
+      if (auto simplified = eliminate_bounded_offset(add->b, add->a, ret->b)) {
+        return simplified.value();
+      }
+    }
+
+    auto eliminate_bounded_offset_rhs = [&](const PrimExpr& lhs, const PrimExpr& base,
+                                            const PrimExpr& offset) -> ffi::Optional<PrimExpr> {
+      ConstIntBound offset_bound = analyzer_->const_int_bound(offset);
+      if (offset_bound->min_value < 0) return std::nullopt;
+
+      auto base_mod = analyzer_->modular_set(base);
+      auto lhs_mod = analyzer_->modular_set(lhs);
+
+      int64_t base_gcd = std::gcd(base_mod->base, base_mod->coeff);
+      int64_t lhs_gcd = std::gcd(lhs_mod->base, lhs_mod->coeff);
+
+      int64_t common_factor = std::gcd(base_gcd, lhs_gcd);
+      int64_t factor = common_factor > 1 ? common_factor : base_gcd;
+      if (factor <= 1) return std::nullopt;
+
+      if (offset_bound->max_value >= factor) return std::nullopt;
+      if (!is_multiple_of(lhs, lhs_gcd, factor)) return std::nullopt;
+
+      if (offset_bound->min_value > 0) {
+        return RecursiveRewrite(lhs <= base, inplace_mode);
+      }
+      if (offset_bound->min_value == 0 && offset_bound->max_value == 0) {
+        return RecursiveRewrite(lhs < base, inplace_mode);
+      }
+      return std::nullopt;
+    };
+
+    if (const auto* add = ret->b.as<prim::AddObj>()) {
+      if (auto simplified = eliminate_bounded_offset_rhs(ret->a, add->a, add->b)) {
+        return simplified.value();
+      }
+      if (auto simplified = eliminate_bounded_offset_rhs(ret->a, add->b, add->a)) {
+        return simplified.value();
+      }
+    }
+
     auto merge_constants = [&]() -> ffi::Optional<PrimExpr> {
       auto [lhs, lhs_offset] = ExtractConstantOffset(ret->a);
       auto [rhs, rhs_offset] = ExtractConstantOffset(ret->b);
@@ -1960,6 +2056,21 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(prim::LT ret, InplaceMode in
       return RecursiveRewrite(merge_constants.value(), inplace_mode);
     }
 
+    auto contains_floordiv = [](const PrimExpr& expr) -> bool {
+      bool found = false;
+      ffi::StructuralVisit(
+          expr,
+          [&found](const Expr& child,
+                   ffi::StructuralVisitorObj* visitor) -> Expected<ffi::Optional<ffi::VisitInterrupt>> {
+            if (child.as<prim::FloorDivObj>()) {
+              found = true;
+              return ffi::VisitInterrupt();
+            }
+            return visitor->DefaultVisitExpected(child);
+          });
+      return found;
+    };
+
     auto common_factor = [&]() -> int64_t {
       auto modular_a = analyzer_->modular_set(ret->a);
       auto modular_b = analyzer_->modular_set(ret->b);
@@ -1968,8 +2079,13 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(prim::LT ret, InplaceMode in
       return std::gcd(gcd_lhs, gcd_rhs);
     }();
     if (common_factor > 1) {
-      return RecursiveRewrite(floordiv(ret->a, common_factor) < floordiv(ret->b, common_factor),
-                              inplace_mode);
+      PrimExpr lhs = Mutate(floordiv(ret->a, common_factor), inplace_mode)
+                         .ValueOrUnchanged(floordiv(ret->a, common_factor));
+      PrimExpr rhs = Mutate(floordiv(ret->b, common_factor), inplace_mode)
+                         .ValueOrUnchanged(floordiv(ret->b, common_factor));
+      if (!contains_floordiv(lhs) && !contains_floordiv(rhs)) {
+        return RecursiveRewrite(lhs < rhs, inplace_mode);
+      }
     }
   }
   return ret;

@@ -206,14 +206,14 @@ _padding_test_cases = {
         inverse=lambda i, j, k: [32 * i + 4 * j + k],
         pre_shape=[116],
         post_shape=[T.int32(4), T.int32(8), T.int32(4)],
-        padding=lambda i, j, k: tvm_tirx.tirx.And(i == 3, 4 * j + k >= 20),
+        padding=lambda i, j, k: tvm_tirx.tirx.And(i == 3, j >= 5),
     ),
     "multiple_right_padding_transpose": dict(
         forward=lambda i: [(i // 4) % 8, i // 32, i % 4],
         inverse=lambda j, i, k: [32 * i + 4 * j + k],
         pre_shape=[116],
         post_shape=[T.int32(8), T.int32(4), T.int32(4)],
-        padding=lambda j, i, k: tvm_tirx.tirx.And(i == 3, 4 * j + k >= 20),
+        padding=lambda j, i, k: tvm_tirx.tirx.And(i == 3, j >= 5),
     ),
     "multiple_left_padding": dict(
         forward=lambda i: [(i + 5) // 32, ((i + 5) // 4) % 8, (i + 5) % 4],

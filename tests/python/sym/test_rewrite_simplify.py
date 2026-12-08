@@ -1862,3 +1862,29 @@ def test_allow_uint_as_index():
     # the mode is scoped: disabled again afterwards
     assert tvm_ffi.structural_equal(analyzer.rewrite_simplify(check), unscoped)
     assert not tvm_ffi.structural_equal(analyzer.rewrite_simplify(np2), T.uint32(0))
+
+
+def test_eliminate_bounded_offset_and_floormod_factoring():
+    analyzer = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    tx = tvm_tirx.tirx.Var("tx", "int32")
+    i = tvm_tirx.tirx.Var("i", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
+    ctx.append(tvm_tirx.sym.RangeConstraint(i, tvm_tirx.ir.Range(0, 4)))
+    ctx.append(tvm_tirx.sym.PredicateConstraint(tvm_tirx.tirx.floormod(n, 4) == 0))
+    analyzer.sync_constraint_context(ctx)
+    tvm_tirx.ir.assert_structural_equal(analyzer.rewrite_simplify(tx * 4 + i < n), tx * 4 < n)
+
+    x = tvm_tirx.tirx.Var("x", "int32")
+    y = tvm_tirx.tirx.Var("y", "int32")
+    z = tvm_tirx.tirx.Var("z", "int32")
+    ctx.append(tvm_tirx.sym.RangeConstraint(z, tvm_tirx.ir.Range(0, 4)))
+    analyzer.sync_constraint_context(ctx)
+    tvm_tirx.ir.assert_structural_equal(
+        analyzer.rewrite_simplify(tvm_tirx.tirx.floormod(x * 8 + y * 4 + z, 16)),
+        tvm_tirx.tirx.floormod(x * 2 + y, 4) * 4 + z,
+    )
+    tvm_tirx.ir.assert_structural_equal(
+        analyzer.rewrite_simplify(tvm_tirx.tirx.truncdiv(tvm_tirx.tirx.truncmod(z, 4), 8)),
+        tvm_tirx.ir.IntImm("int32", 0),
+    )
