@@ -368,3 +368,36 @@ def test_standalone_16bit_scalar_arguments(host, cubin):
     out = tvm_tirx.runtime.empty((2,), "uint16", tvm_tirx.cuda(0))
     run(out, 1.5)
     np.testing.assert_array_equal(out.numpy(), [0x3E00, 0x3FC0])
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="requires CUDA")
+def test_cuda_module_launch_on_fresh_thread():
+    import threading
+
+    @T.function
+    def add_one_kernel(x: T.Tensor((32,), T.float32), y: T.Tensor((32,), T.float32)):
+        with T.launch_thread("threadIdx.x", 32) as tx:
+            y[tx] = x[tx] + T.float32(1.0)
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": env.cuda_arch()})
+    ex = tvm_tirx.compile(add_one_kernel, target=target)
+    dev = tvm_tirx.cuda(0)
+    x_np = np.arange(32, dtype="float32")
+    x = tvm_tirx.runtime.tensor(x_np, dev)
+    y = tvm_tirx.runtime.empty((32,), "float32", dev)
+
+    errors = []
+
+    def worker():
+        try:
+            ex(x, y)
+            dev.sync()
+        except Exception as err:  # pragma: no cover
+            errors.append(err)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    assert not errors, f"Worker thread failed: {errors[0]}"
+    np.testing.assert_allclose(y.numpy(), x_np + 1.0)

@@ -49,6 +49,15 @@
 
 namespace tvm {
 namespace runtime {
+namespace {
+
+inline void EnsureCurrentDeviceContext(int device_id) {
+  // Driver API entry points require a current context on this thread. `cudaGetDevice`
+  // reports the logical device, but it does not guarantee the primary context is bound.
+  TVM_FFI_CHECK_CUDA_ERROR(cudaSetDevice(device_id));
+}
+
+}  // namespace
 
 #ifndef CUDA_DRIVER_CALL
 #define CUDA_DRIVER_CALL(x)                                             \
@@ -148,6 +157,7 @@ class CUDAModuleObj : public ffi::ModuleObj {
   // get a CUfunction from primary context in device_id
   CUfunction GetFunc(int device_id, const std::string& func_name) {
     std::lock_guard<std::mutex> lock(mutex_);
+    EnsureCurrentDeviceContext(device_id);
     // must recheck under the lock scope
     if (module_[device_id] == nullptr) {
       CUDA_DRIVER_CALL(cuModuleLoadData(&(module_[device_id]), code_.data()));
@@ -216,6 +226,7 @@ class CUDAWrappedFunc {
     TVM_FFI_CHECK_CUDA_ERROR(cudaGetDevice(&device_id));
     TVM_FFI_CHECK_GE(device_id, 0, ValueError);
     TVM_FFI_CHECK_LT(device_id, kMaxNumGPUs, ValueError);
+    EnsureCurrentDeviceContext(device_id);
     auto& device = (*devices_)[device_id];
     CUfunction function;
     {
@@ -244,6 +255,18 @@ class CUDAWrappedFunc {
       ffi::String cuda = m_->InspectSource("");
       if (cuda.length() != 0) os << "// func_name=" << func_name_ << "\n" << cuda;
       TVM_FFI_THROW(InternalError) << os.str();
+    }
+    if (result == CUDA_SUCCESS) {
+      cudaError_t last_err = cudaPeekAtLastError();
+      if (last_err != cudaSuccess) {
+        const char* err_name = nullptr;
+        cuGetErrorName(static_cast<CUresult>(last_err), &err_name);
+        const char* err_str = cudaGetErrorString(last_err);
+        // Clear the sticky error so subsequent CUDA calls are not poisoned.
+        (void)cudaGetLastError();
+        TVM_FFI_THROW(CUDAError) << func_name_ << ": " << (err_name ? err_name : "unknown")
+                                 << " - " << (err_str ? err_str : "");
+      }
     }
   }
 
