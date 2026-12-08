@@ -1032,8 +1032,8 @@ void Z3Prover::IngestBinding(const Var& var, const Range& new_range) {
 void Z3Prover::IngestBinding(const Var& var, const PrimExpr& expr) {
   return impl_->IngestBinding(var, expr, true);
 }
-void Z3Prover::IngestPredicate(const PrimExpr& constraint) {
-  impl_->AddPredicate(constraint, false);
+void Z3Prover::IngestPredicate(const PrimExpr& constraint, bool is_assume) {
+  impl_->AddPredicate(constraint, is_assume);
 }
 ffi::String Z3Prover::GetSMTLIB2(const ffi::Optional<PrimExpr> expr) {
   detail::TempConstraintScope query(impl_->analyzer);
@@ -1094,7 +1094,7 @@ TVM_TIRX_DLL bool Z3Prover::CanProve(const PrimExpr& expr) {
 }
 void Z3Prover::IngestBinding(const Var& var, const Range& new_range) {}
 void Z3Prover::IngestBinding(const Var& var, const PrimExpr& expr) {}
-void Z3Prover::IngestPredicate(const PrimExpr& constraint) {}
+void Z3Prover::IngestPredicate(const PrimExpr& constraint, bool is_assume) {}
 ffi::String Z3Prover::GetSMTLIB2(const ffi::Optional<PrimExpr> expr) {
   detail::TempConstraintScope query(impl_->analyzer);
   return "; Z3 Prover is disabled.";

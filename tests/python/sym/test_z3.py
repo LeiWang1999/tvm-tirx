@@ -1083,5 +1083,36 @@ def test_z3_rlimit_pass_context_config():
             Analyzer()
 
 
+def test_z3_assume_always_propagates_to_prover():
+    analyzer = Analyzer()
+    _require_z3(analyzer)
+    ctx = tvm_tirx.sym.ConstraintContext()
+    x = tirx.Var("x", "int32")
+    buf = tirx.Var("buf", tirx.TensorType((4,), "int32"))
+    call = tirx.call_extern("foo", x, ty="int32")
+
+    # Default PredicateConstraint (assume_always=False) ignores effectful reads/calls.
+    parent = ctx
+    ctx = ctx.snapshot()
+    ctx.append(tvm_tirx.sym.PredicateConstraint(buf[0] > 5))
+    ctx.append(tvm_tirx.sym.PredicateConstraint(call > 5))
+    analyzer.sync_constraint_context(ctx)
+    assert not analyzer.can_prove(buf[0] > 0, SB)
+    assert not analyzer.can_prove(call > 0, SB)
+
+    # Explicit assume_always=True propagates is_assume to Z3Prover and RewriteSimplifier.
+    ctx = parent.snapshot()
+    ctx.append(tvm_tirx.sym.PredicateConstraint(buf[0] > 5, assume_always=True))
+    ctx.append(tvm_tirx.sym.PredicateConstraint(call > 5, assume_always=True))
+    analyzer.sync_constraint_context(ctx)
+    assert analyzer.can_prove(buf[0] > 0, SB)
+    assert analyzer.can_prove(call > 0, SB)
+
+    # Restoring parent context drops the assumed facts.
+    analyzer.sync_constraint_context(parent)
+    assert not analyzer.can_prove(buf[0] > 0, SB)
+    assert not analyzer.can_prove(call > 0, SB)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

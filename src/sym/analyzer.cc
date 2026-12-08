@@ -194,21 +194,26 @@ void AnalyzerObj::IngestConstraint(const Constraint& fact) {
         SideEffect(range->range->extent) <= CallEffectKind::kPure)
       IngestBinding(range->var, range->range);
   } else if (const auto* predicate = fact.as<PredicateConstraintObj>()) {
-    const auto facts = PreparePredicate(predicate->condition);
+    const bool is_assume = predicate->assume_always;
+    const auto facts = PreparePredicate(predicate->condition, is_assume);
     for (const PrimExpr& condition : facts) {
-      const_int_bound.IngestPredicate(condition);
-      modular_set.IngestPredicate(condition);
-      rewrite_simplify.IngestPredicate(condition);
-      int_set.IngestPredicate(condition);
-      z3_prover.IngestPredicate(condition);
+      if (SideEffect(condition) <= CallEffectKind::kPure) {
+        const_int_bound.IngestPredicate(condition);
+        modular_set.IngestPredicate(condition);
+        int_set.IngestPredicate(condition);
+      }
+      rewrite_simplify.IngestPredicate(condition, is_assume);
+      z3_prover.IngestPredicate(condition, is_assume);
     }
   }
 }
 
-std::vector<PrimExpr> AnalyzerObj::PreparePredicate(const PrimExpr& predicate) {
-  // assume_always promises truth, not stable values of mutable reads. Until
-  // translation models that distinction, effectful facts are conservatively ignored.
-  if (SideEffect(predicate) > CallEffectKind::kPure) return {};
+std::vector<PrimExpr> AnalyzerObj::PreparePredicate(const PrimExpr& predicate,
+                                                    bool allow_effectful) {
+  // Non-assume predicates containing effectful reads or calls are conservatively
+  // ignored because subsequent evaluations may observe different values.
+  // Explicit assume_always predicates are forwarded to assume-aware backends.
+  if (!allow_effectful && SideEffect(predicate) > CallEffectKind::kPure) return {};
   PrimType type = predicate.ty();
   if (!type.IsScalar() ||
       !(type.MatchesCode(DLDataTypeCode::kDLBool) || type.MatchesCode(DLDataTypeCode::kDLInt) ||

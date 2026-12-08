@@ -316,7 +316,7 @@ class RewriteSimplifier {
   // Record a range relation after AnalyzerObj validates and orders the premises.
   void IngestBinding(const Var& var, const Range& range);
   // Consume a predicate prepared against the preceding premise prefix.
-  void IngestPredicate(const PrimExpr& constraint);
+  void IngestPredicate(const PrimExpr& constraint, bool is_assume = false);
   friend class CanonicalSimplifier;
   // Borrow the owning analyzer for cross-backend queries.
   explicit RewriteSimplifier(AnalyzerObj* parent);
@@ -533,7 +533,7 @@ class Z3Prover {
   // Record a half-open variable range from the accepted premise prefix.
   void IngestBinding(const Var& var, const Range& range);
   // Consume a predicate prepared against the preceding premise prefix.
-  void IngestPredicate(const PrimExpr& constraint);
+  void IngestPredicate(const PrimExpr& constraint, bool is_assume = false);
   friend class Analyzer;
   // Borrow the owning analyzer for cross-backend queries.
   explicit Z3Prover(AnalyzerObj* parent);
@@ -723,7 +723,7 @@ class TVM_TIRX_DLL AnalyzerObj : public ffi::Object {
   // Dispatch a supported pure premise to the participating backends.
   void IngestConstraint(const Constraint& constraint);
   // Normalize and derive predicate facts using only the already valid prefix.
-  std::vector<PrimExpr> PreparePredicate(const PrimExpr& condition);
+  std::vector<PrimExpr> PreparePredicate(const PrimExpr& condition, bool allow_effectful = false);
   // Accepted premise prefix, advanced after each fact during synchronization.
   ConstraintContext last_snapshot_;
   // Query-local premises, managed in LIFO order by TempConstraintScope.

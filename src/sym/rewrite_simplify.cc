@@ -2527,9 +2527,11 @@ void RewriteSimplifier::IngestBinding(const Var& var, const Range& range) {
   impl_->known_comparisons_.IngestBinding(var, range);
 }
 
-void RewriteSimplifier::IngestPredicate(const PrimExpr& constraint) {
-  impl_->AddPredicate(constraint, false);
-  impl_->known_comparisons_.IngestPredicate(constraint);
+void RewriteSimplifier::IngestPredicate(const PrimExpr& constraint, bool is_assume) {
+  impl_->AddPredicate(constraint, is_assume);
+  if (SideEffect(constraint) <= CallEffectKind::kPure) {
+    impl_->known_comparisons_.IngestPredicate(constraint);
+  }
 }
 
 ffi::ObjectRef RewriteSimplifier::GetStatsCounters() const { return impl_->GetStatsCounters(); }
