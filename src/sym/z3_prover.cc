@@ -185,7 +185,7 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     scope_stack_.push_back({});
     scope_side_effects_.push_back({});
     // use rlimit, not timeout to ensure deterministic behavior
-    SetRLimit(10000U);
+    SetRLimit(100000U);
   }
 
   // Materialize only on a proving/debug query. The single root journal records
@@ -205,9 +205,9 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     if (timeout_ms != UINT_MAX) {
       solver->set("timeout", timeout_ms);
     }
-    if (rlimit != UINT_MAX) {
-      solver->set("rlimit", rlimit);
-    }
+    // The constructor always sets a budget. UINT_MAX is also a valid explicit
+    // budget; only zero requests unlimited resources.
+    solver->set("rlimit", rlimit);
     TVM_FFI_ICHECK_EQ(scope_side_effects_.size(), scope_stack_.size());
     for (size_t scope_index = 0; scope_index < scope_stack_.size(); ++scope_index) {
       for (const Scope& entry : scope_stack_[scope_index]) {

@@ -1069,5 +1069,19 @@ def test_z3_other_bit_masks_use_bitvectors(dtype, mask):
     assert "bvand" in analyzer.get_smtlib2(masked == 0)
 
 
+def test_z3_rlimit_pass_context_config():
+    with tvm_tirx.transform.PassContext(config={"sym.z3_rlimit": 1}):
+        analyzer = Analyzer()
+        _require_z3(analyzer)
+        a = tirx.Var("a", "int32")
+        b = tirx.Var("b", "int32")
+        c = tirx.Var("c", "int32")
+        # Very low rlimit is accepted and applied without error.
+        _ = analyzer.can_prove(implies(tirx.all(a > 0, b > 0, c > 0), ((b - a) // c) * c + a <= b))
+    with pytest.raises(ValueError, match="sym.z3_rlimit"):
+        with tvm_tirx.transform.PassContext(config={"sym.z3_rlimit": -1}):
+            Analyzer()
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

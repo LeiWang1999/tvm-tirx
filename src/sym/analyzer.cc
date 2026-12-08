@@ -25,10 +25,12 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/prim/expr.h>
 #include <tvm/ir/prim/op.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/sym/analyzer.h>
 
 #include <algorithm>
+#include <limits>
 #include <unordered_set>
 
 #include "const_fold.h"
@@ -55,7 +57,16 @@ AnalyzerObj::AnalyzerObj()
       rewrite_simplify(this),
       canonical_simplify(this),
       int_set(this),
-      z3_prover(this) {}
+      z3_prover(this) {
+  // Capture the compilation default now, even if Z3 materializes only after
+  // this PassContext exits. Explicit per-analyzer settings can still override it.
+  if (auto limit = transform::PassContext::Current()->GetConfig<int64_t>("sym.z3_rlimit")) {
+    int64_t value = limit.value();
+    TVM_FFI_CHECK(value >= 0 && value <= std::numeric_limits<unsigned>::max(), ValueError)
+        << "sym.z3_rlimit must be between 0 and " << std::numeric_limits<unsigned>::max();
+    z3_prover.SetRLimit(static_cast<unsigned>(value));
+  }
+}
 
 void AnalyzerObj::SetZ3DefaultFallback(bool enabled) { z3_default_fallback_ = enabled; }
 
@@ -433,6 +444,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            })
       .def("sym.AnalyzerGetZ3Stats",
            [](Analyzer analyzer) { return analyzer->z3_prover.GetStats(); });
+
+  ::tvm::transform::PassContext::RegisterConfigOption<int64_t>("sym.z3_rlimit");
 }
 
 }  // namespace sym
