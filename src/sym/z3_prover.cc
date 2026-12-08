@@ -889,7 +889,30 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
   }
   z3::expr Dispatch_(const IntImmObj* op) override { return IntegerValue(*ctx, op->value); }
 
+  std::optional<z3::expr> TryLowBitMask(const PrimExpr& value, const PrimExpr& mask,
+                                        unsigned bit_width) {
+    auto imm_opt = mask.as<IntImm>();
+    if (!imm_opt.has_value() || bit_width == 0 || bit_width > 64) return std::nullopt;
+    auto val_opt = (*imm_opt)->value.as<int64_t>();
+    if (!val_opt.has_value() || *val_opt < 0) return std::nullopt;
+
+    // A mask of k low bits is 2^k - 1. Use unsigned arithmetic so that
+    // INT64_MAX + 1 is representable as the modulus.
+    uint64_t modulus = static_cast<uint64_t>(*val_opt) + 1;
+    if ((modulus & (modulus - 1)) != 0) return std::nullopt;
+
+    // The bit-vector path interprets its result as signed. When the mask
+    // clears the sign bit, x & (2^k - 1) equals x mod 2^k even for negative x.
+    if (modulus > (uint64_t{1} << (bit_width - 1))) return std::nullopt;
+    return z3::mod(VisitInt(value), ctx->int_val(modulus));
+  }
+
   z3::expr Dispatch_(const prim::BitwiseAndObj* op) override {
+    unsigned bit_width = std::max(op->a.ty().bits(), op->b.ty().bits());
+    if (IsZ3SupportedExpr(op->a.get()) && IsZ3SupportedExpr(op->b.get())) {
+      if (auto masked = TryLowBitMask(op->a, op->b, bit_width)) return *masked;
+      if (auto masked = TryLowBitMask(op->b, op->a, bit_width)) return *masked;
+    }
     return VisitBitwiseOp(z3::operator&, op, op->a, op->b);
   }
   z3::expr Dispatch_(const prim::BitwiseOrObj* op) override {
