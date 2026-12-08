@@ -524,5 +524,23 @@ class TestModularSetBound(BaseCompare):
         return request.param
 
 
+def test_zero_divisor_returns_unbounded_instead_of_crashing():
+    analyzer = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    a = tvm_tirx.tirx.Var("a", "int32")
+    b = tvm_tirx.tirx.Var("b", "int32")
+    ctx.append(tvm_tirx.sym.PredicateConstraint(b == 0))
+    analyzer.sync_constraint_context(ctx)
+    for expr in [
+        tvm_tirx.tirx.floordiv(a, b),
+        tvm_tirx.tirx.floormod(a, b),
+        tvm_tirx.tirx.truncdiv(a, b),
+        tvm_tirx.tirx.truncmod(a, b),
+    ]:
+        bound = analyzer.const_int_bound(expr)
+        assert bound.min_value == -(1 << 31)
+        assert bound.max_value == (1 << 31) - 1
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

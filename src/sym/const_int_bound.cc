@@ -242,8 +242,10 @@ class ConstIntBoundAnalyzer::Impl final
    * \param divisor The input divsor entry
    * \return The processed entry
    */
-  Entry AssumeNoZeroDivisor(Entry divisor) {
-    TVM_FFI_ICHECK(!divisor.is_const(0)) << "Find divide by zero";
+  std::optional<Entry> AssumeNoZeroDivisor(Entry divisor) {
+    if (divisor.is_const(0)) {
+      return std::nullopt;
+    }
     // NOTE: here we make the assumption that
     // divide by zero won't happen in a valid program
     // this is important for us to get a lot of symbolic shape bound right
@@ -297,13 +299,20 @@ class ConstIntBoundAnalyzer::Impl final
 
   Entry Dispatch_(const prim::DivObj* op) final {
     Entry a = Dispatch(op->a);
-    Entry b = AssumeNoZeroDivisor(Dispatch(op->b));
-    return HandleDivision(a, b, op->ty.as_or_throw<PrimType>(), InfAwareDiv);
+    auto b = AssumeNoZeroDivisor(Dispatch(op->b));
+    if (!b.has_value()) {
+      return Everything(op->ty.as_or_throw<PrimType>());
+    }
+    return HandleDivision(a, b.value(), op->ty.as_or_throw<PrimType>(), InfAwareDiv);
   }
 
   Entry Dispatch_(const prim::ModObj* op) final {
     Entry a = Dispatch(op->a);
-    Entry b = AssumeNoZeroDivisor(Dispatch(op->b));
+    auto b_opt = AssumeNoZeroDivisor(Dispatch(op->b));
+    if (!b_opt.has_value()) {
+      return Everything(op->ty.as_or_throw<PrimType>());
+    }
+    Entry b = b_opt.value();
 
     if (b.min_value > 0) {
       int64_t b_max_cap = InfAwareAdd(b.max_value, -1);
@@ -384,7 +393,6 @@ class ConstIntBoundAnalyzer::Impl final
 
       return interval_bound;
     } else {
-      TVM_FFI_ICHECK(!b.is_const(0)) << "mod by zero";
       // mod by negative value is rare,
       // and we just use the simpliest rule.
       return Everything(op->ty.as_or_throw<PrimType>());
@@ -393,8 +401,11 @@ class ConstIntBoundAnalyzer::Impl final
 
   Entry Dispatch_(const prim::FloorDivObj* op) final {
     Entry a = Dispatch(op->a);
-    Entry b = AssumeNoZeroDivisor(Dispatch(op->b));
-    return HandleDivision(a, b, op->ty.as_or_throw<PrimType>(), InfAwareFloorDiv);
+    auto b = AssumeNoZeroDivisor(Dispatch(op->b));
+    if (!b.has_value()) {
+      return Everything(op->ty.as_or_throw<PrimType>());
+    }
+    return HandleDivision(a, b.value(), op->ty.as_or_throw<PrimType>(), InfAwareFloorDiv);
   }
 
   Entry Dispatch_(const prim::FloorModObj* op) final {
@@ -416,7 +427,11 @@ class ConstIntBoundAnalyzer::Impl final
      * That is, min(0, b_min + 1) <= floormod(a, b) <= max(0, b_max - 1)
      */
     Entry a = Dispatch(op->a);
-    Entry b = AssumeNoZeroDivisor(Dispatch(op->b));
+    auto b_opt = AssumeNoZeroDivisor(Dispatch(op->b));
+    if (!b_opt.has_value()) {
+      return Everything(op->ty.as_or_throw<PrimType>());
+    }
+    Entry b = b_opt.value();
 
     if (b.min_value > 0) {
       int64_t b_max_cap = InfAwareAdd(b.max_value, -1);
@@ -470,7 +485,6 @@ class ConstIntBoundAnalyzer::Impl final
 
       return interval_bound;
     } else {
-      TVM_FFI_ICHECK(!b.is_const(0)) << "floormod by zero";
       int64_t b_min_cap = InfAwareAdd(b.min_value, 1);
       int64_t b_max_cap = InfAwareAdd(b.max_value, -1);
       return Intersect(MakeBound(std::min(static_cast<int64_t>(0), b_min_cap),
