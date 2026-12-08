@@ -174,5 +174,18 @@ def test_simplify_float_division():
     tvm_tirx.ir.assert_structural_equal(ry, sy)
 
 
+def test_can_prove_structured_boolean_reasoning():
+    ana = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    x = tirx.Var("x", "int32")
+    y = tirx.Var("y", "int32")
+    ctx.append(tvm_tirx.sym.RangeConstraint(x, tvm_tirx.ir.Range(0, 16)))
+    ctx.append(tvm_tirx.sym.RangeConstraint(y, tvm_tirx.ir.Range(0, 8)))
+    ana.sync_constraint_context(ctx)
+    assert ana.can_prove(tirx.Not((x >= 16) | (y >= 8)))
+    assert ana.can_prove((x < 16) & (y < 8))
+    assert ana.can_prove((x < 16) | (y < 0))
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

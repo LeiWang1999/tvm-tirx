@@ -292,7 +292,75 @@ bool AnalyzerObj::CanProve(const PrimExpr& expr, ProofStrength strength) {
   }
   PrimExpr simplified = Simplify(expr);
   const auto* as_int = simplified.as<IntImmObj>();
-  if (as_int && as_int->value != 0) return true;
+  if (as_int) return as_int->value != 0;
+
+  // Structured boolean reasoning for Not/Or/And (and bitwise counterparts on bool).
+  if (const auto* not_node = simplified.as<prim::NotObj>()) {
+    const PrimExpr& a = not_node->a;
+    if (const auto* p = a.as<prim::LTObj>()) {
+      return CanProve(prim::GE(p->a, p->b), strength);
+    }
+    if (const auto* p = a.as<prim::LEObj>()) {
+      return CanProve(prim::GT(p->a, p->b), strength);
+    }
+    if (const auto* p = a.as<prim::GTObj>()) {
+      return CanProve(prim::LE(p->a, p->b), strength);
+    }
+    if (const auto* p = a.as<prim::GEObj>()) {
+      return CanProve(prim::LT(p->a, p->b), strength);
+    }
+    if (const auto* p = a.as<prim::EQObj>()) {
+      return CanProve(prim::NE(p->a, p->b), strength);
+    }
+    if (const auto* p = a.as<prim::NEObj>()) {
+      return CanProve(prim::EQ(p->a, p->b), strength);
+    }
+    if (const auto* or_node = a.as<prim::OrObj>()) {
+      return CanProve(prim::And(prim::Not(or_node->a), prim::Not(or_node->b)), strength);
+    }
+    if (const auto* and_node = a.as<prim::AndObj>()) {
+      return CanProve(prim::Or(prim::Not(and_node->a), prim::Not(and_node->b)), strength);
+    }
+    if (a.ty().MatchesCode(DLDataTypeCode::kDLBool)) {
+      if (const auto* bor = a.as<prim::BitwiseOrObj>()) {
+        return CanProve(prim::And(prim::Not(bor->a), prim::Not(bor->b)), strength);
+      }
+      if (const auto* band = a.as<prim::BitwiseAndObj>()) {
+        return CanProve(prim::Or(prim::Not(band->a), prim::Not(band->b)), strength);
+      }
+    }
+    if (const auto* inner_not = a.as<prim::NotObj>()) {
+      return CanProve(inner_not->a, strength);
+    }
+    if (const auto* a_const = Simplify(a).as<IntImmObj>(); a_const && a_const->value == 0) {
+      return true;
+    }
+  }
+  if (const auto* or_node = simplified.as<prim::OrObj>()) {
+    if (CanProve(or_node->a, strength) || CanProve(or_node->b, strength)) {
+      return true;
+    }
+  }
+  if (const auto* and_node = simplified.as<prim::AndObj>()) {
+    if (CanProve(and_node->a, strength) && CanProve(and_node->b, strength)) {
+      return true;
+    }
+  }
+  if (simplified.ty().MatchesCode(DLDataTypeCode::kDLBool)) {
+    if (const auto* bor = simplified.as<prim::BitwiseOrObj>()) {
+      if (CanProve(bor->a, strength) || CanProve(bor->b, strength)) {
+        return true;
+      }
+    }
+    if (const auto* band = simplified.as<prim::BitwiseAndObj>()) {
+      if (CanProve(band->a, strength) && CanProve(band->b, strength)) {
+        return true;
+      }
+    }
+    if (const auto* bnot = simplified.as<prim::BitwiseNotObj>()) {
+      return CanProve(prim::Not(bnot->a), strength);
+    }
+  }
   if (strength >= ProofStrength::kSymbolicBound) {
     // NOTE: we intentionally only pattern match common bound predicate i < bound
     // and put this implementation at the top-level.
