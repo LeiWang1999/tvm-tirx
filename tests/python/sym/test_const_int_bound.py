@@ -542,5 +542,21 @@ def test_zero_divisor_returns_unbounded_instead_of_crashing():
         assert bound.max_value == (1 << 31) - 1
 
 
+def test_bitwise_or_and_xor_bounds():
+    analyzer = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    a = tvm_tirx.tirx.Var("a", "int32")
+    b = tvm_tirx.tirx.Var("b", "int32")
+    ctx.append(tvm_tirx.sym.RangeConstraint(a, tvm_tirx.ir.Range(0, 8)))
+    ctx.append(tvm_tirx.sym.RangeConstraint(b, tvm_tirx.ir.Range(2, 12)))
+    analyzer.sync_constraint_context(ctx)
+    or_bound = analyzer.const_int_bound(a | b)
+    assert or_bound.min_value == 2
+    assert or_bound.max_value == 15
+    xor_bound = analyzer.const_int_bound(a ^ b)
+    assert xor_bound.min_value == 0
+    assert xor_bound.max_value == 15
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

@@ -569,6 +569,42 @@ class ConstIntBoundAnalyzer::Impl final
     }
   }
 
+  static int BitWidthNonNeg(int64_t v) {
+    if (v <= 0) return 0;
+    int bw = 0;
+    while (v) {
+      ++bw;
+      v >>= 1;
+    }
+    return bw;
+  }
+
+  Entry Dispatch_(const prim::BitwiseOrObj* op) final {
+    Entry a = Dispatch(op->a);
+    Entry b = Dispatch(op->b);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (a.min_value >= 0 && b.min_value >= 0) {
+      int k = std::max(BitWidthNonNeg(a.max_value), BitWidthNonNeg(b.max_value));
+      if (k >= 63) return Everything(dtype);
+      int64_t ub = (static_cast<int64_t>(1) << k) - 1;
+      return Intersect(MakeBound(std::max(a.min_value, b.min_value), ub), Everything(dtype));
+    }
+    return Everything(dtype);
+  }
+
+  Entry Dispatch_(const prim::BitwiseXorObj* op) final {
+    Entry a = Dispatch(op->a);
+    Entry b = Dispatch(op->b);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (a.min_value >= 0 && b.min_value >= 0) {
+      int k = std::max(BitWidthNonNeg(a.max_value), BitWidthNonNeg(b.max_value));
+      if (k >= 63) return Everything(dtype);
+      int64_t ub = (static_cast<int64_t>(1) << k) - 1;
+      return Intersect(MakeBound(0, ub), Everything(dtype));
+    }
+    return Everything(dtype);
+  }
+
   void AddPredicate(const PrimExpr& constraint) {
     auto info = DetectBoundInfo(constraint);
     additional_info_.insert(additional_info_.end(), info.begin(), info.end());
