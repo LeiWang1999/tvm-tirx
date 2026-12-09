@@ -489,19 +489,93 @@ TVM_DEFINE_CMPOP_EXPR_MUTATE_WITH_TYPE_MATCH(prim::GEObj, operator>=);
 
 UnchangedOr<Expr> IndexDataTypeRewriter::Mutate_(const CallObj* op, InplaceMode inplace_mode) {
   // handle if_then_else condition
-  if (op->op.same_as(prim::if_then_else_op()) && op->ty.as<PrimTypeObj>()) {
+  if (op->op.same_as(prim::if_then_else_op()) && op->ty.as<PrimTypeObj>() && op->args.size() == 3) {
     bool is_condition = is_condition_;
     is_condition_ = true;
-    PrimExpr cond = Mutate(op->args[0]).ValueOrUnchanged(op->args[0]).as_or_throw<PrimExpr>();
+    auto cond_result = Mutate(op->args[0], inplace_mode);
+    bool cond_unchanged = cond_result.UnchangedOrSameAs(op->args[0]);
+    PrimExpr cond = std::move(cond_result).ValueOrUnchanged(op->args[0]).as_or_throw<PrimExpr>();
     is_condition_ = is_condition;
-    PrimExpr true_value = Mutate(op->args[1]).ValueOrUnchanged(op->args[1]).as_or_throw<PrimExpr>();
+
+    auto true_result = Mutate(op->args[1], inplace_mode);
+    bool true_unchanged = true_result.UnchangedOrSameAs(op->args[1]);
+    PrimExpr true_value =
+        std::move(true_result).ValueOrUnchanged(op->args[1]).as_or_throw<PrimExpr>();
+
+    auto false_result = Mutate(op->args[2], inplace_mode);
+    bool false_unchanged = false_result.UnchangedOrSameAs(op->args[2]);
     PrimExpr false_value =
-        Mutate(op->args[2]).ValueOrUnchanged(op->args[2]).as_or_throw<PrimExpr>();
+        std::move(false_result).ValueOrUnchanged(op->args[2]).as_or_throw<PrimExpr>();
+
+    PrimType orig_dtype = op->ty.as_or_throw<PrimType>();
     PrimType true_dtype = true_value.ty();
     PrimType false_dtype = false_value.ty();
-    PrimType dtype = true_dtype.WithBits(std::max(true_dtype.bits(), false_dtype.bits()));
-    if (true_dtype != dtype) true_value = prim::cast(true_value, dtype);
-    if (false_dtype != dtype) false_value = prim::cast(false_value, dtype);
+    PrimType dtype = orig_dtype;
+
+    if (true_dtype == false_dtype) {
+      dtype = true_dtype;
+    } else {
+      auto is_int_type = [](const PrimType& t) {
+        return t.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt);
+      };
+      auto same_lanes = [](const PrimType& a, const PrimType& b) {
+        if (a.IsScalableVector() != b.IsScalableVector()) return false;
+        return a.IsScalableVector() ? a.VScaleFactor() == b.VScaleFactor() : a.lanes() == b.lanes();
+      };
+      auto fits_int_imm = [&](const PrimExpr& expr, const PrimType& target_ty) {
+        const auto* imm = expr.as<IntImmObj>();
+        if (imm == nullptr || !target_ty.IsScalar() || !is_int_type(target_ty) ||
+            target_ty.bits() <= 0 || target_ty.bits() > 64) {
+          return false;
+        }
+        PrimExpr min_expr = prim::min_value(target_ty);
+        PrimExpr max_expr = prim::max_value(target_ty);
+        const auto* min_imm = min_expr.as<IntImmObj>();
+        const auto* max_imm = max_expr.as<IntImmObj>();
+        return min_imm != nullptr && max_imm != nullptr && imm->value >= min_imm->value &&
+               imm->value <= max_imm->value;
+      };
+
+      bool true_dtype_changed = true_dtype != op->args[1].as_or_throw<PrimExpr>().ty();
+      bool false_dtype_changed = false_dtype != op->args[2].as_or_throw<PrimExpr>().ty();
+
+      if (is_int_type(true_dtype) && is_int_type(false_dtype) &&
+          same_lanes(true_dtype, false_dtype)) {
+        if (fits_int_imm(false_value, true_dtype) &&
+            (true_dtype == orig_dtype || (true_dtype_changed && !false_dtype_changed))) {
+          false_value = prim::cast(false_value, true_dtype);
+          false_unchanged = false;
+          dtype = true_dtype;
+        } else if (fits_int_imm(true_value, false_dtype) &&
+                   (false_dtype == orig_dtype || (false_dtype_changed && !true_dtype_changed))) {
+          true_value = prim::cast(true_value, false_dtype);
+          true_unchanged = false;
+          dtype = false_dtype;
+        } else if (true_dtype_changed || false_dtype_changed) {
+          if (true_dtype.bits() > false_dtype.bits()) {
+            dtype = true_dtype;
+          } else if (false_dtype.bits() > true_dtype.bits()) {
+            dtype = false_dtype;
+          } else {
+            dtype = true_dtype.MatchesCode(DLDataTypeCode::kDLUInt)
+                        ? true_dtype
+                        : true_dtype.WithCode(DLDataTypeCode::kDLUInt);
+          }
+          if (true_dtype != dtype) {
+            true_value = prim::cast(true_value, dtype);
+            true_unchanged = false;
+          }
+          if (false_dtype != dtype) {
+            false_value = prim::cast(false_value, dtype);
+            false_unchanged = false;
+          }
+        }
+      }
+    }
+
+    if (cond_unchanged && true_unchanged && false_unchanged && dtype == orig_dtype) {
+      return ffi::Unchanged();
+    }
     return Call(dtype, op->op, {cond, true_value, false_value}, op->attrs, {}, op->loc)
         .as_or_throw<PrimExpr>();
   }

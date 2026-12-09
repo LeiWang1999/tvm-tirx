@@ -346,5 +346,94 @@ def test_narrow_uint64_bounded_still_narrows():
     tvm_tirx.ir.assert_structural_equal(after, expect.with_attr("global_symbol", "main"))
 
 
+@pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn", "float4_e2m1fn", "uint8"])
+def test_narrow_if_then_else_preserves_mismatched_arm_dtype(dtype):
+    a_var = tvm_tirx.tirx.Var("A", tvm_tirx.tirx.TensorType((16,), dtype))
+    b_var = tvm_tirx.tirx.Var("B", tvm_tirx.tirx.TensorType((16,), dtype))
+    i_var = tvm_tirx.tirx.Var("i", "int64")
+    cond = i_var < tvm_tirx.ir.IntImm("int64", 8)
+    load_a = tvm_tirx.ir.TensorLoad(a_var, [i_var])
+    ite = tvm_tirx.ir.Call(
+        "prim.if_then_else",
+        [cond, load_a, tvm_tirx.ir.IntImm("int32", 0)],
+        ty=dtype,
+    )
+    store_b = tvm_tirx.ir.TensorStore(b_var, [i_var], ite)
+    loop = tvm_tirx.ir.For(
+        i_var,
+        tvm_tirx.ir.IntImm("int64", 0),
+        tvm_tirx.ir.IntImm("int64", 16),
+        tvm_tirx.ir.IntImm("int64", 1),
+        tvm_tirx.ir.ForKind.DEFAULT,
+        tvm_tirx.ir.SeqStmt([store_b]),
+    )
+    func = tvm_tirx.tirx.Function([a_var, b_var], tvm_tirx.ir.SeqStmt([loop])).with_attr(
+        "global_symbol", "main"
+    )
+    mod = tvm_tirx.IRModule({"main": func})
+
+    after = tvm_tirx.tirx.transform.NarrowDataType(32)(mod)["main"]
+    narrowed_loop = after.body.seq[0]
+    assert str(narrowed_loop.var.ty.dtype) == "int32"
+    narrowed_store = narrowed_loop.body.seq[0]
+    narrowed_ite = narrowed_store.value
+    assert isinstance(narrowed_ite, tvm_tirx.ir.Call)
+    assert str(narrowed_ite.ty.dtype) == dtype
+    if dtype == "uint8":
+        assert str(narrowed_ite.args[2].ty.dtype) == "uint8"
+
+
+def test_narrow_if_then_else_non_fitting_int32_arm_not_widened():
+    a_var = tvm_tirx.tirx.Var("A", tvm_tirx.tirx.TensorType((16,), "uint8"))
+    b_var = tvm_tirx.tirx.Var("B", tvm_tirx.tirx.TensorType((16,), "uint8"))
+    i_var = tvm_tirx.tirx.Var("i", "int64")
+    cond = i_var < tvm_tirx.ir.IntImm("int64", 8)
+    load_a = tvm_tirx.ir.TensorLoad(a_var, [i_var])
+    ite = tvm_tirx.ir.Call(
+        "prim.if_then_else",
+        [cond, load_a, tvm_tirx.ir.IntImm("int32", 300)],
+        ty="uint8",
+    )
+    store_b = tvm_tirx.ir.TensorStore(b_var, [i_var], ite)
+    loop = tvm_tirx.ir.For(
+        i_var,
+        tvm_tirx.ir.IntImm("int64", 0),
+        tvm_tirx.ir.IntImm("int64", 16),
+        tvm_tirx.ir.IntImm("int64", 1),
+        tvm_tirx.ir.ForKind.DEFAULT,
+        tvm_tirx.ir.SeqStmt([store_b]),
+    )
+    func = tvm_tirx.tirx.Function([a_var, b_var], tvm_tirx.ir.SeqStmt([loop])).with_attr(
+        "global_symbol", "main"
+    )
+    mod = tvm_tirx.IRModule({"main": func})
+
+    after = tvm_tirx.tirx.transform.NarrowDataType(32)(mod)["main"]
+    narrowed_store = after.body.seq[0].body.seq[0]
+    narrowed_ite = narrowed_store.value
+    assert isinstance(narrowed_ite, tvm_tirx.ir.Call)
+    assert str(narrowed_ite.ty.dtype) == "uint8"
+
+
+def test_narrow_if_then_else_integer_branch_reconciliation():
+    @T.function
+    def before(A: T.Tensor((16,), "float32"), B: T.Tensor((16,), "int32"), n: T.int64):
+        if n < T.int64(16):
+            A[n] = T.float32(1)
+        out: T.let[T.int64] = T.if_then_else(n < T.int64(8), n, T.int64(0))
+        B[0] = T.Cast("int32", out)
+
+    after = tvm_tirx.tirx.transform.ForceNarrowIndexToInt32()(
+        tvm_tirx.IRModule({"main": before.with_attr("global_symbol", "main")})
+    )["main"]
+    bind_stmt = after.body.seq[1]
+    assert isinstance(bind_stmt, tvm_tirx.ir.Bind)
+    assert str(bind_stmt.var.ty.dtype) == "int32"
+    assert isinstance(bind_stmt.value, tvm_tirx.ir.Call)
+    assert str(bind_stmt.value.ty.dtype) == "int32"
+    assert str(bind_stmt.value.args[1].ty.dtype) == "int32"
+    assert str(bind_stmt.value.args[2].ty.dtype) == "int32"
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
