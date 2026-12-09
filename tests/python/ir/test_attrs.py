@@ -223,6 +223,62 @@ def test_generated_op_api_constructs_dictionary_attrs():
     assert call.ty == tvm_tirx.ir.PrimType("int32")
 
 
+def test_region_stmt_attrs_structural_equal_and_hash_with_body_defs():
+    def make_region():
+        scalar_var = tvm_tirx.tirx.Var("x", "int32")
+        tensor_var = tvm_tirx.tirx.Var(
+            "mbar", tvm_tirx.tirx.TensorType((4,), "uint64", scope="shared")
+        )
+        alloc_call = tvm_tirx.ir.Call(
+            "tirx.alloc_tensor",
+            [],
+            ty_args=[tvm_tirx.tirx.TensorType((4,), "uint64", scope="shared")],
+        )
+        body = tvm_tirx.ir.SeqStmt(
+            [
+                tvm_tirx.ir.Bind(scalar_var, tvm_tirx.ir.IntImm("int32", 1)),
+                tvm_tirx.ir.Bind(tensor_var, alloc_call),
+                tvm_tirx.ir.Evaluate(scalar_var),
+            ]
+        )
+        return tvm_tirx.ir.RegionStmt(
+            tvm_tirx.ir.Op.get("tirx.device_scope"),
+            [],
+            [],
+            {"scalar_ref": scalar_var, "tensor_map": {tensor_var: 1}},
+            body,
+        )
+
+    r1 = make_region()
+    r2 = make_region()
+    tvm_tirx.ir.assert_structural_equal(r1, r2)
+    assert tvm_ffi.structural_hash(r1) == tvm_ffi.structural_hash(r2)
+
+    # Also verify StructuralMutator / ConvertSSA rewrites body-defined vars inside attrs.
+    scalar_var = tvm_tirx.tirx.Var("dup", "int32")
+    body = tvm_tirx.ir.SeqStmt(
+        [
+            tvm_tirx.ir.Bind(scalar_var, tvm_tirx.ir.IntImm("int32", 1)),
+            tvm_tirx.ir.Evaluate(scalar_var),
+        ]
+    )
+    reg = tvm_tirx.ir.RegionStmt(
+        tvm_tirx.ir.Op.get("tirx.device_scope"),
+        [],
+        [],
+        {"scalar_ref": scalar_var},
+        body,
+    )
+    func = tvm_tirx.tirx.Function([], tvm_tirx.ir.SeqStmt([reg, reg])).with_attr(
+        "global_symbol", "main"
+    )
+    ssa_mod = tvm_tirx.tirx.transform.ConvertSSA()(tvm_tirx.IRModule({"main": func}))
+    seq = ssa_mod["main"].body.seq
+    assert not seq[0].attrs["scalar_ref"].same_as(seq[1].attrs["scalar_ref"])
+    assert seq[0].attrs["scalar_ref"].same_as(seq[0].body.seq[0].var)
+    assert seq[1].attrs["scalar_ref"].same_as(seq[1].body.seq[0].var)
+
+
 if __name__ == "__main__":
     test_dict_attrs()
     test_attrs_equal()

@@ -717,7 +717,6 @@ TVM_FFI_INLINE ffi::Expected<ffi::Optional<ffi::VisitInterrupt>> RegionStmtVisit
       return hooks[*op].CallExpected(visitor, value);
     }
 
-    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(visitor->VisitExpected(self->attrs));
     TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(visitor->VisitExpected(self->args));
     TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(visitor->WithDefRegionKind(
         kTVMFFIDefRegionKindSimple, [&]() { return visitor->VisitExpected(self->body_params); }));
@@ -727,6 +726,7 @@ TVM_FFI_INLINE ffi::Expected<ffi::Optional<ffi::VisitInterrupt>> RegionStmtVisit
           return visitor->VisitExpected(self->body);
         });
     TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(result_body);
+    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(visitor->VisitExpected(self->attrs));
     return visitor->WithDefRegionKind(kTVMFFIDefRegionKindSimple,
                                       [&]() { return visitor->VisitExpected(self->result_vars); });
   } catch (const ffi::Error& error) {
@@ -744,8 +744,6 @@ TVM_FFI_INLINE ffi::Expected<ffi::UnchangedOr<ffi::Any>> RegionStmtMutate(
       if (copying.count(*op)) return InvokeMutateHook(copying[*op], mutator, value);
     }
 
-    TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(ffi::UnchangedOr<DictAttrs>, mapped_attrs,
-                                      mutator->MutateExpected(self->attrs));
     TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(ffi::UnchangedOr<ffi::Array<Expr>>, mapped_args,
                                       mutator->MutateExpected(self->args));
     ffi::Array<Var> old_body_params = self->body_params;
@@ -771,14 +769,14 @@ TVM_FFI_INLINE ffi::Expected<ffi::UnchangedOr<ffi::Any>> RegionStmtMutate(
             }
           }
 
-          AddLaunchCoordinates(
-              mutator,
-              mapped_attrs.IsUnchanged() ? self->attrs
-                                         : ffi::AnyView(mapped_attrs).cast<DictAttrs>(),
-              mapped_args.IsUnchanged() ? self->args
-                                        : ffi::AnyView(mapped_args).cast<ffi::Array<Expr>>());
+          AddLaunchCoordinates(mutator, self->attrs,
+                               mapped_args.IsUnchanged()
+                                   ? self->args
+                                   : ffi::AnyView(mapped_args).cast<ffi::Array<Expr>>());
           return mutator->MutateExpected(self->body);
         }));
+    TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(ffi::UnchangedOr<DictAttrs>, mapped_attrs,
+                                      mutator->MutateExpected(self->attrs));
     ffi::Array<Var> old_result_vars = self->result_vars;
     TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(ffi::UnchangedOr<ffi::Array<Var>>, mapped_result_vars,
                                       mutator->WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
@@ -831,9 +829,6 @@ TVM_FFI_INLINE ffi::Expected<ffi::UnchangedOr<ffi::Any>> RegionStmtMaybeInplaceM
     }
 
     TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
-        ffi::UnchangedOr<DictAttrs>, mapped_attrs,
-        mutator->MutateExpected(self->attrs, ffi::InplaceMode::kAllow));
-    TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
         ffi::UnchangedOr<ffi::Array<Expr>>, mapped_args,
         mutator->MutateExpected(self->args, ffi::InplaceMode::kAllow));
     ffi::Array<Var> old_body_params = self->body_params;
@@ -860,14 +855,15 @@ TVM_FFI_INLINE ffi::Expected<ffi::UnchangedOr<ffi::Any>> RegionStmtMaybeInplaceM
             }
           }
 
-          AddLaunchCoordinates(
-              mutator,
-              mapped_attrs.IsUnchanged() ? self->attrs
-                                         : ffi::AnyView(mapped_attrs).cast<DictAttrs>(),
-              mapped_args.IsUnchanged() ? self->args
-                                        : ffi::AnyView(mapped_args).cast<ffi::Array<Expr>>());
+          AddLaunchCoordinates(mutator, self->attrs,
+                               mapped_args.IsUnchanged()
+                                   ? self->args
+                                   : ffi::AnyView(mapped_args).cast<ffi::Array<Expr>>());
           return mutator->MutateExpected(self->body, ffi::InplaceMode::kAllow);
         }));
+    TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
+        ffi::UnchangedOr<DictAttrs>, mapped_attrs,
+        mutator->MutateExpected(self->attrs, ffi::InplaceMode::kAllow));
     ffi::Array<Var> old_result_vars = self->result_vars;
     TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(ffi::UnchangedOr<ffi::Array<Var>>, mapped_result_vars,
                                       mutator->WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {

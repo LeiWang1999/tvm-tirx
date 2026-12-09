@@ -208,11 +208,11 @@ class RegionStmtObj : public StmtObj {
     namespace refl = tvm::ffi::reflection;
     refl::ObjectDef<RegionStmtObj>()
         .def_ro("op", &RegionStmtObj::op)
-        .def_ro("attrs", &RegionStmtObj::attrs)
         .def_ro("args", &RegionStmtObj::args)
         .def_ro("body_params", &RegionStmtObj::body_params,
                 refl::AttachFieldFlag::SEqHashDefSimple())
         .def_ro("body", &RegionStmtObj::body)
+        .def_ro("attrs", &RegionStmtObj::attrs)
         .def_ro("result_vars", &RegionStmtObj::result_vars,
                 refl::AttachFieldFlag::SEqHashDefSimple());
   }

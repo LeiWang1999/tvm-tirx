@@ -216,16 +216,18 @@ UnchangedOr<Stmt> IRConvertSSA::Mutate_(const WhileObj* op, InplaceMode inplace_
 }
 
 UnchangedOr<Stmt> IRConvertSSA::Mutate_(const RegionStmtObj* op, InplaceMode inplace_mode) {
-  auto attrs = Mutate(op->attrs, InplaceMode::kDisallow)
-                   .as_or_throw<UnchangedOr<DictAttrs>>()
-                   .ValueOrUnchanged(op->attrs);
   auto args = Mutate(op->args, InplaceMode::kDisallow)
                   .as_or_throw<UnchangedOr<ffi::Array<Expr>>>()
                   .ValueOrUnchanged(op->args);
   ffi::Array<Var> params;
+  DictAttrs attrs = op->attrs;
   Stmt body = scope_.WithNewScope([&]() -> Stmt {
     for (const Var& var : op->body_params) params.push_back(DefineVar(var));
-    return Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
+    Stmt new_body = Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
+    attrs = Mutate(op->attrs, InplaceMode::kDisallow)
+                .as_or_throw<UnchangedOr<DictAttrs>>()
+                .ValueOrUnchanged(op->attrs);
+    return new_body;
   });
   ffi::Array<Var> results;
   for (const Var& var : op->result_vars) results.push_back(DefineVar(var));

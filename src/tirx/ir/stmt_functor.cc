@@ -136,11 +136,11 @@ ffi::Optional<VisitInterrupt> StmtExprVisitor::Visit_(const BindObj* op) {
 }
 
 ffi::Optional<VisitInterrupt> StmtExprVisitor::Visit_(const RegionStmtObj* op) {
-  TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->attrs));
   TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args));
   TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->WithDefRegionKind(
       kTVMFFIDefRegionKindSimple, [&]() { return this->Visit(op->body_params); }));
   TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->body));
+  TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->attrs));
   return this->WithDefRegionKind(kTVMFFIDefRegionKindSimple,
                                  [&]() { return this->Visit(op->result_vars); });
 }
@@ -242,12 +242,12 @@ UnchangedOr<Stmt> StmtExprMutator::Mutate_(const BindObj* op, InplaceMode inplac
 }
 
 UnchangedOr<Stmt> StmtExprMutator::Mutate_(const RegionStmtObj* op, InplaceMode inplace_mode) {
-  auto attrs = Mutate(op->attrs, inplace_mode).as_or_throw<UnchangedOr<DictAttrs>>();
   auto args = Mutate(op->args, inplace_mode).as_or_throw<UnchangedOr<ffi::Array<Expr>>>();
   auto body_params = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
     return Mutate(op->body_params, inplace_mode).as_or_throw<UnchangedOr<ffi::Array<Var>>>();
   });
   auto body = Mutate(op->body, inplace_mode);
+  auto attrs = Mutate(op->attrs, inplace_mode).as_or_throw<UnchangedOr<DictAttrs>>();
   auto result_vars = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
     return Mutate(op->result_vars, inplace_mode).as_or_throw<UnchangedOr<ffi::Array<Var>>>();
   });
