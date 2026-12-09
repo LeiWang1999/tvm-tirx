@@ -292,6 +292,8 @@ class LoopUnroller : public StmtExprMutator {
     // For loop must have a constant integer extent
     TVM_FFI_ICHECK_NE(value, -1) << "loop doesn't have a constant integer extent";
     if (value == 0) return Evaluate(0);
+    int step = GetStep(op);
+    TVM_FFI_ICHECK_GT(step, 0) << "loop doesn't have a positive constant step";
     Stmt body = op->body;
     ffi::Map<Var, PrimExpr> vmap;
     ffi::Array<Stmt> unrolled;
@@ -303,27 +305,40 @@ class LoopUnroller : public StmtExprMutator {
       return ffi::Unchanged();
     };
     for (int i = 0; i < value; ++i) {
-      vmap.Set(op->var, op->begin + IntImm(op->var.ty(), i));
-      Stmt step =
+      vmap.Set(op->var, op->begin + IntImm(op->var.ty(), static_cast<int64_t>(i) * step));
+      Stmt unrolled_step =
           ffi::StructuralMap<ffi::WalkOrder::kPreOrder>(body, f_substitute).as_or_throw<Stmt>();
-      unrolled.push_back(step);
+      unrolled.push_back(unrolled_step);
     }
     return SeqStmt(unrolled);
   }
 
  private:
-  // returns the extent of the loop if it's a constant integer, otherwise return -1
+  // returns the positive constant step of the loop, otherwise return -1
+  int GetStep(const ForObj* op) {
+    PrimExpr step = analyzer_->Simplify(op->step);
+    const IntImmObj* v = step.as<IntImmObj>();
+    if (v == nullptr) return -1;
+    auto value = v->value.as<int>();
+    if (!value.has_value() || *value <= 0) return -1;
+    return *value;
+  }
+
+  // returns the trip count of the loop if extent and step are constant integers, otherwise return
+  // -1
   int GetExtent(const ForObj* op) {
+    int step = GetStep(op);
+    if (step <= 0) return -1;
     // constant folding.
     PrimExpr extent = analyzer_->Simplify(Range::GetExtentFromBeginEnd(op->begin, op->end));
     const IntImmObj* v1 = extent.as<IntImmObj>();
-    int value = -1;
+    if (v1 == nullptr) return -1;
     // integers that do not fit in int32_t are treated as symbolic,
     // as it's impossible to unroll such large loops
-    if (v1 != nullptr) {
-      value = v1->value.as<int>().value_or(-1);
-    }
-    return value;
+    auto ext = v1->value.as<int>();
+    if (!ext.has_value()) return -1;
+    if (*ext <= 0) return 0;
+    return 1 + (*ext - 1) / step;
   }
 
   struct UnrollPolicy {

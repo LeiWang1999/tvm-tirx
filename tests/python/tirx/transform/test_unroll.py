@@ -315,5 +315,88 @@ def test_unroll_loop_optional_annotations():
     tvm_tirx.ir.assert_structural_equal(lowered, Expected)
 
 
+@pytest.mark.parametrize("end", [6, 5])
+def test_unroll_loop_with_step(end):
+    @I.ir_module
+    class Before:
+        @T.function
+        def main(Ab: T.Tensor((8,), "int32")):
+            for i in T.unroll(0, end, step=2):
+                Ab[i] = i
+
+    @I.ir_module
+    class Expected:
+        @T.function
+        def main(Ab: T.Tensor((8,), "int32")):
+            Ab[0] = 0
+            Ab[2] = 2
+            Ab[4] = 4
+
+    after = tvm_tirx.tirx.transform.UnrollLoop()(Before)
+    tvm_tirx.ir.assert_structural_equal(after, Expected)
+
+
+def test_unroll_loop_with_step_nonzero_and_symbolic_begin():
+    @I.ir_module
+    class Before:
+        @T.function
+        def main(Ab: T.Tensor((16,), "int32"), n: T.int32):
+            for i in T.unroll(1, 6, step=2):
+                Ab[i] = i
+            for j in T.unroll(n, n + 5, step=2):
+                Ab[j] = j
+
+    @I.ir_module
+    class Expected:
+        @T.function
+        def main(Ab: T.Tensor((16,), "int32"), n: T.int32):
+            Ab[1] = 1
+            Ab[3] = 3
+            Ab[5] = 5
+            Ab[n] = n
+            Ab[n + 2] = n + 2
+            Ab[n + 4] = n + 4
+
+    after = tvm_tirx.tirx.transform.UnrollLoop()(Before)
+    tvm_tirx.ir.assert_structural_equal(after, Expected)
+
+
+def test_unroll_loop_step_edge_cases():
+    @I.ir_module
+    class Before:
+        @T.function
+        def main(Ab: T.Tensor((8,), "int32"), step_sym: T.int32):
+            # Trip count is 3 (<= auto_max_step=3), even though end - begin = 6.
+            for i in T.serial(0, 6, step=2):
+                Ab[i] = i
+            # Empty loop unrolls to no-op.
+            for i in T.unroll(5, 3, step=2):
+                Ab[i] = i
+            # Symbolic or non-positive step must not be auto-unrolled.
+            for i in T.serial(0, 6, step=step_sym):
+                Ab[i] = i
+            for i in T.serial(0, 6, step=-1):
+                Ab[i] = i
+
+    @I.ir_module
+    class Expected:
+        @T.function
+        def main(Ab: T.Tensor((8,), "int32"), step_sym: T.int32):
+            Ab[0] = 0
+            Ab[2] = 2
+            Ab[4] = 4
+            T.evaluate(0)
+            for i in T.serial(0, 6, step=step_sym):
+                Ab[i] = i
+            for i in T.serial(0, 6, step=-1):
+                Ab[i] = i
+
+    with tvm_tirx.ir.transform.PassContext(
+        config={"tirx.UnrollLoop": {"auto_max_step": 3, "explicit_unroll": True}}
+    ):
+        after = tvm_tirx.tirx.transform.UnrollLoop()(Before)
+    tvm_tirx.ir.assert_structural_equal(after, Expected)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
