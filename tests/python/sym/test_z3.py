@@ -1114,5 +1114,61 @@ def test_z3_assume_always_propagates_to_prover():
     assert not analyzer.can_prove(call > 0, SB)
 
 
+def test_z3_unsigned_bitwise_shift_arith_and_cast_soundness():
+    z3 = pytest.importorskip("z3")
+    analyzer = Analyzer()
+    _require_z3(analyzer)
+
+    u8 = tirx.Var("u8", "uint8")
+    u32 = tirx.Var("u32", "uint32")
+
+    # Unsigned bitwise OR with MSB=1 must stay non-negative (ubv_to_int).
+    assert analyzer.can_prove(
+        (u8 | tvm_tirx.ir.IntImm("uint8", 150)) >= tvm_tirx.ir.IntImm("uint8", 150), SB
+    )
+    assert not analyzer.can_prove(
+        tirx.min(u8 | tvm_tirx.ir.IntImm("uint8", 150), tvm_tirx.ir.IntImm("uint8", 247))
+        < tvm_tirx.ir.IntImm("uint8", 1)
+    )
+    assert "ubv_to_int" in analyzer.get_smtlib2(
+        (u8 | tvm_tirx.ir.IntImm("uint8", 150)) >= tvm_tirx.ir.IntImm("uint8", 150)
+    )
+
+    # Unsigned BitwiseNot and logical right shift (bvlshr + ubv_to_int).
+    smt_rshift = analyzer.get_smtlib2(
+        (tvm_tirx.ir.IntImm("uint8", 255) >> u8) <= tvm_tirx.ir.IntImm("uint8", 255)
+    )
+    assert "bvlshr" in smt_rshift and "ubv_to_int" in smt_rshift
+    solver = z3.Solver()
+    solver.from_string(
+        analyzer.get_smtlib2(
+            (tvm_tirx.ir.IntImm("uint8", 255) >> tvm_tirx.ir.IntImm("uint8", 1))
+            != tvm_tirx.ir.IntImm("uint8", 127)
+        )
+    )
+    assert solver.check() == z3.sat
+
+    solver_not = z3.Solver()
+    solver_not.from_string(
+        analyzer.get_smtlib2((~tvm_tirx.ir.IntImm("uint8", 0)) == tvm_tirx.ir.IntImm("uint8", 255))
+    )
+    assert solver_not.check() == z3.unsat
+
+    # Unsigned wrapping subtraction must not evaluate to negative integers in Z3.
+    assert not analyzer.can_prove(
+        u8 <= (tvm_tirx.ir.IntImm("uint8", 2) - tvm_tirx.ir.IntImm("uint8", 50))
+    )
+    assert analyzer.can_prove(
+        (tvm_tirx.ir.IntImm("uint8", 2) - tvm_tirx.ir.IntImm("uint8", 50))
+        == tvm_tirx.ir.IntImm("uint8", 208),
+        SB,
+    )
+
+    # Narrowing/sign-changing Cast must not pass through as an identity.
+    solver_cast = z3.Solver()
+    solver_cast.from_string(analyzer.get_smtlib2(tirx.Cast("int32", u32) >= 0))
+    assert solver_cast.check() == z3.sat
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

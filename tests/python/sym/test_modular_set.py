@@ -24,12 +24,84 @@ import tvm_tirx.testing
 def test_cast():
     analyzer = tvm_tirx.sym.Analyzer()
     x = tvm_tirx.tirx.Var("x", "int8")
+    # Unconstrained int8 can be negative (e.g. -1 -> uint32(-3) == 4294967293 = 1 mod 3),
+    # so casting to uint32 cannot preserve non-power-of-two moduli.
+    m = analyzer.modular_set((x * 3).astype("uint32"))
+    assert m.coeff == 1
+    assert m.base == 0
+    # Signed widening preserves the modulus, as does non-negative cast to uint32.
+    m = analyzer.modular_set((x * 3).astype("int32"))
+    assert m.coeff == 3
+    assert m.base == 0
+    ctx = tvm_tirx.sym.ConstraintContext()
+    ctx.append(tvm_tirx.sym.PredicateConstraint(x >= 0))
+    analyzer.sync_constraint_context(ctx)
     m = analyzer.modular_set((x * 3).astype("uint32"))
     assert m.coeff == 3
     assert m.base == 0
     m = analyzer.modular_set((x * 3 + 1).astype("float32").astype("int32"))
     assert m.coeff == 3
     assert m.base == 1
+
+
+def test_cast_and_uint_wraparound_soundness():
+    an = tvm_tirx.sym.Analyzer()
+    i64 = tvm_tirx.tirx.Var("i64", "int64")
+    u32 = tvm_tirx.tirx.Var("u32", "uint32")
+    u8 = tvm_tirx.tirx.Var("u8", "uint8")
+
+    # Narrowing Cast must only preserve power-of-two factors dividing 2^dst_bits.
+    m_i32_3 = an.modular_set(tvm_tirx.tirx.Cast("int32", i64 * tvm_tirx.ir.IntImm("int64", 3)))
+    assert (m_i32_3.coeff, m_i32_3.base) == (1, 0)
+    m_i32_12 = an.modular_set(tvm_tirx.tirx.Cast("int32", i64 * tvm_tirx.ir.IntImm("int64", 12)))
+    assert (m_i32_12.coeff, m_i32_12.base) == (4, 0)
+    assert not an.can_prove(
+        tvm_tirx.tirx.Cast("int32", i64 * tvm_tirx.ir.IntImm("int64", 3))
+        % tvm_tirx.ir.IntImm("int32", 3)
+        <= 0
+    )
+
+    # Constant wrapping across Cast.
+    m_neg1_u8 = an.modular_set(tvm_tirx.tirx.Cast("uint8", tvm_tirx.ir.IntImm("int64", -1)))
+    assert (m_neg1_u8.coeff, m_neg1_u8.base) == (0, 255)
+
+    # Unsigned arithmetic wraparound invalidates non-power-of-two moduli.
+    m_u32_mul3 = an.modular_set(u32 * tvm_tirx.ir.IntImm("uint32", 3))
+    assert (m_u32_mul3.coeff, m_u32_mul3.base) == (1, 0)
+    m_u32_mul12 = an.modular_set(u32 * tvm_tirx.ir.IntImm("uint32", 12))
+    assert (m_u32_mul12.coeff, m_u32_mul12.base) == (4, 0)
+    assert not an.can_prove(
+        tvm_tirx.tirx.Cast(
+            "int32", (u32 * tvm_tirx.ir.IntImm("uint32", 3)) % tvm_tirx.ir.IntImm("uint32", 3)
+        )
+        <= 0
+    )
+
+    m_u32_sub = an.modular_set(
+        tvm_tirx.ir.IntImm("uint32", 7) - tvm_tirx.ir.IntImm("uint32", 9)
+    )
+    assert (m_u32_sub.coeff, m_u32_sub.base) == (0, (1 << 32) - 2)
+
+    m_u8_shl = an.modular_set(
+        (u8 * tvm_tirx.ir.IntImm("uint8", 3)) << tvm_tirx.ir.IntImm("uint8", 1)
+    )
+    assert (m_u8_shl.coeff, m_u8_shl.base) == (2, 0)
+
+    ctx_u = tvm_tirx.sym.ConstraintContext()
+    ctx_u.append(
+        tvm_tirx.sym.PredicateConstraint(
+            u32 % tvm_tirx.ir.IntImm("uint32", 3) == tvm_tirx.ir.IntImm("uint32", 0)
+        )
+    )
+    an.sync_constraint_context(ctx_u)
+    m_u32_add3 = an.modular_set(u32 + tvm_tirx.ir.IntImm("uint32", 3))
+    assert (m_u32_add3.coeff, m_u32_add3.base) == (1, 0)
+    assert not an.can_prove(
+        tvm_tirx.tirx.Cast(
+            "int32", (u32 + tvm_tirx.ir.IntImm("uint32", 3)) % tvm_tirx.ir.IntImm("uint32", 3)
+        )
+        <= 0
+    )
 
 
 def test_add_sub():

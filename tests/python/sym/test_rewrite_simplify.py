@@ -1911,3 +1911,47 @@ def test_contradictory_bounds_do_not_mis_simplify():
     ctx_k.append(tvm_tirx.sym.PredicateConstraint(k <= 2))
     analyzer.sync_constraint_context(ctx_k)
     assert analyzer.can_prove(k * 64 <= 128)
+
+
+def test_common_factor_no_int32_truncation():
+    analyzer = tvm_tirx.sym.Analyzer()
+    # #2129: 2**32 common_factor must not truncate to int32 zero in floordiv.
+    expr = tvm_tirx.tirx.Cast("int32", tvm_tirx.ir.IntImm("uint64", 4294967296)) >= (
+        tvm_tirx.tirx.Cast("int32", tvm_tirx.ir.IntImm("uint64", 0))
+    )
+    analyzer.can_prove(expr)
+
+    v0 = tvm_tirx.tirx.Var("v0", "int64")
+    res = analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(v0 <= tvm_tirx.ir.IntImm("int64", 1 << 32), 100, -100),
+        {
+            v0: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("int64", -(1 << 63)), tvm_tirx.ir.IntImm("int64", -(1 << 63))
+            )
+        },
+    )
+    assert int(res.min_value) == 100 and int(res.max_value) == 100
+
+    ctx = tvm_tirx.sym.ConstraintContext()
+    ctx.append(
+        tvm_tirx.sym.PredicateConstraint(
+            tvm_tirx.tirx.floormod(v0, tvm_tirx.ir.IntImm("int64", 1 << 32)) == 0
+        )
+    )
+    analyzer.sync_constraint_context(ctx)
+    assert analyzer.simplify(v0 < tvm_tirx.ir.IntImm("int64", 1 << 32)) is not None
+
+    # Narrowing Cast from int64 SumExpr with out-of-range constant or INT32_MIN scale
+    # must not crash IntImm range checks during CanonicalSimplifier normalization.
+    v2_64 = tvm_tirx.tirx.Var("v2_64", "int64")
+    e_cast_oob = tvm_tirx.tirx.max(
+        tvm_tirx.ir.IntImm("int32", 0),
+        tvm_tirx.tirx.Cast("int32", tvm_tirx.ir.IntImm("int64", 4294967295) - v2_64),
+    )
+    assert tvm_tirx.sym.Analyzer().simplify(e_cast_oob) is not None
+
+    v0_32 = tvm_tirx.tirx.Var("v0_32", "int32")
+    v1_32 = tvm_tirx.tirx.Var("v1_32", "int32")
+    assert (
+        analyzer.can_prove(v0_32 * tvm_tirx.ir.IntImm("int32", -(1 << 31)) != v1_32) is False
+    )

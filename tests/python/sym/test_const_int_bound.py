@@ -126,7 +126,9 @@ class TestCastBound(BaseCompare):
 
     @pytest.fixture(
         params=[
-            TestCase(tmod(x, 3).astype("uint32"), (0, 2)),
+            # truncmod(int8(-1), 3) == -1 wraps to 2**32 - 1 when cast to uint32.
+            TestCase(tmod(x, 3).astype("uint32"), (0, 2**32 - 1)),
+            TestCase((tmod(x, 3) + 2).astype("uint32"), (0, 4)),
             TestCase(tmod(x, 3).astype("float32").astype("int32"), (-2, 2)),
         ],
         scope="session",
@@ -575,6 +577,288 @@ def test_contradictory_divisor_bounds_do_not_crash():
         bound = analyzer.const_int_bound(expr)
         assert bound.min_value == -(1 << 31)
         assert bound.max_value == (1 << 31) - 1
+
+
+def test_if_then_else_bounds():
+    analyzer = tvm_tirx.sym.Analyzer()
+    n = tvm_tirx.tirx.Var("n", "int32")
+    x = tvm_tirx.tirx.Var("x", "int32")
+
+    ext = tvm_tirx.tirx.if_then_else(
+        0 < n, tvm_tirx.tirx.floordiv(tvm_tirx.tirx.min(n, 24) - 1, 16) * 16 + 16, 0
+    )
+    bound = analyzer.const_int_bound(ext)
+    assert (bound.min_value, bound.max_value) == (0, 32)
+
+    pos_only = tvm_tirx.tirx.if_then_else(x > 0, x, 0)
+    bound_pos = analyzer.const_int_bound(pos_only)
+    assert (bound_pos.min_value, bound_pos.max_value) == (0, (1 << 31) - 1)
+
+    # Nested and shared-variable branches must not trigger memoization conflicts.
+    nested = tvm_tirx.tirx.if_then_else(
+        x > 0, tvm_tirx.tirx.if_then_else(x < 5, x + 1, x - 1), x - 1
+    )
+    bound_nested = analyzer.const_int_bound(nested)
+    assert (bound_nested.min_value, bound_nested.max_value) == (-(1 << 31) - 1, (1 << 31) - 2)
+
+    # Unreachable branch under outer constraint must not widen.
+    ctx = tvm_tirx.sym.ConstraintContext()
+    ctx.append(tvm_tirx.sym.PredicateConstraint(x >= 0))
+    ctx.append(tvm_tirx.sym.PredicateConstraint(x <= 10))
+    analyzer.sync_constraint_context(ctx)
+    pruned = analyzer.const_int_bound(tvm_tirx.tirx.if_then_else(x > 20, 100, x))
+    assert (pruned.min_value, pruned.max_value) == (0, 10)
+
+    # Unreachable false branch and folded multi-var conditions must also prune.
+    ctx_false = tvm_tirx.sym.ConstraintContext()
+    ctx_false.append(tvm_tirx.sym.PredicateConstraint(n >= 1))
+    ctx_false.append(tvm_tirx.sym.PredicateConstraint(n <= 16))
+    analyzer.sync_constraint_context(ctx_false)
+    pruned_false = analyzer.const_int_bound(tvm_tirx.tirx.if_then_else(0 < n, n, 1000))
+    assert (pruned_false.min_value, pruned_false.max_value) == (1, 16)
+
+    i = tvm_tirx.tirx.Var("i", "int32")
+    ctx_range = tvm_tirx.sym.ConstraintContext()
+    ctx_range.append(tvm_tirx.sym.RangeConstraint(i, tvm_tirx.ir.Range(1, 17)))
+    analyzer.sync_constraint_context(ctx_range)
+    pruned_range = analyzer.const_int_bound(tvm_tirx.tirx.if_then_else(i > 0, i, 1000))
+    assert (pruned_range.min_value, pruned_range.max_value) == (1, 16)
+
+    x2 = tvm_tirx.tirx.Var("x2", "int32")
+    y2 = tvm_tirx.tirx.Var("y2", "int32")
+    ctx_multi = tvm_tirx.sym.ConstraintContext()
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(x2 >= 0))
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(x2 <= 5))
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(y2 >= 0))
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(y2 <= 5))
+    analyzer.sync_constraint_context(ctx_multi)
+    pruned_le = analyzer.const_int_bound(tvm_tirx.tirx.if_then_else(x2 <= 10, x2 * 2, -999))
+    assert (pruned_le.min_value, pruned_le.max_value) == (0, 10)
+    pruned_sum = analyzer.const_int_bound(tvm_tirx.tirx.if_then_else(x2 + y2 > 20, 999, x2))
+    assert (pruned_sum.min_value, pruned_sum.max_value) == (0, 5)
+
+    # Outer TempConstraintScope premise must prune unreachable inner false branch.
+    ctx_wide = tvm_tirx.sym.ConstraintContext()
+    ctx_wide.append(tvm_tirx.sym.PredicateConstraint(n >= -5))
+    ctx_wide.append(tvm_tirx.sym.PredicateConstraint(n <= 16))
+    analyzer.sync_constraint_context(ctx_wide)
+    nested_pruned = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(n >= 1, tvm_tirx.tirx.if_then_else(0 < n, n, 1000), 0)
+    )
+    assert (nested_pruned.min_value, nested_pruned.max_value) == (0, 16)
+
+    # Soundness: narrowing/sign-changing Cast and unsigned wrapping arithmetic
+    # in if_then_else predicates must not falsely prune reachable branches.
+    ctx_cast = tvm_tirx.sym.ConstraintContext()
+    ctx_cast.append(tvm_tirx.sym.PredicateConstraint(x >= -5))
+    ctx_cast.append(tvm_tirx.sym.PredicateConstraint(x <= 5))
+    analyzer.sync_constraint_context(ctx_cast)
+    # Probe 2: Cast("int32", Cast("uint8", x)) >= 200 is reachable for x == -1.
+    b_probe2 = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("int32", tvm_tirx.tirx.Cast("uint8", x)) >= 200, 100, -100
+        )
+    )
+    assert (b_probe2.min_value, b_probe2.max_value) == (-100, 100)
+
+    u32 = tvm_tirx.tirx.Var("u32", "uint32")
+    ctx_u32 = tvm_tirx.sym.ConstraintContext()
+    ctx_u32.append(tvm_tirx.sym.PredicateConstraint(u32 >= tvm_tirx.ir.IntImm("uint32", 4294967196)))
+    ctx_u32.append(tvm_tirx.sym.PredicateConstraint(u32 <= tvm_tirx.ir.IntImm("uint32", 4294967295)))
+    analyzer.sync_constraint_context(ctx_u32)
+    # Probe 4a: uint32 addition wraparound + Cast("int64", ...) < 100 is reachable.
+    b_probe4a = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("int64", u32 + tvm_tirx.ir.IntImm("uint32", 50))
+            < tvm_tirx.ir.IntImm("int64", 100),
+            100,
+            -100,
+        )
+    )
+    assert (b_probe4a.min_value, b_probe4a.max_value) == (-100, 100)
+
+    # REPRO 1 & Hit #301: Cast("int32", uint32) and bitwise ops under uint32 bounds.
+    ctx_u32_max = tvm_tirx.sym.ConstraintContext()
+    ctx_u32_max.append(
+        tvm_tirx.sym.PredicateConstraint(u32 == tvm_tirx.ir.IntImm("uint32", 0xFFFFFFFF))
+    )
+    analyzer.sync_constraint_context(ctx_u32_max)
+    b_repro1 = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(tvm_tirx.tirx.Cast("int32", u32) < 0, 100, -100)
+    )
+    assert b_repro1.max_value == 100
+
+    ctx_u32_301 = tvm_tirx.sym.ConstraintContext()
+    ctx_u32_301.append(
+        tvm_tirx.sym.PredicateConstraint(u32 >= tvm_tirx.ir.IntImm("uint32", 4294967286))
+    )
+    ctx_u32_301.append(
+        tvm_tirx.sym.PredicateConstraint(u32 <= tvm_tirx.ir.IntImm("uint32", 4294967291))
+    )
+    analyzer.sync_constraint_context(ctx_u32_301)
+    b_hit301 = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(
+            -1 <= (tvm_tirx.tirx.truncdiv(tvm_tirx.tirx.Cast("int32", u32), 2) & -1), 100, -100
+        )
+    )
+    assert (b_hit301.min_value, b_hit301.max_value) == (-100, 100)
+
+    # Unsigned bitwise / wraparound in const_int_bound(if_then_else(...))
+    v1_u8 = tvm_tirx.tirx.Var("v1_u8", "uint8")
+    ctx_u8 = tvm_tirx.sym.ConstraintContext()
+    ctx_u8.append(tvm_tirx.sym.PredicateConstraint(v1_u8 >= tvm_tirx.ir.IntImm("uint8", 1)))
+    ctx_u8.append(tvm_tirx.sym.PredicateConstraint(v1_u8 <= tvm_tirx.ir.IntImm("uint8", 247)))
+    analyzer.sync_constraint_context(ctx_u8)
+    b_1602 = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(v1_u8 > (v1_u8 | tvm_tirx.ir.IntImm("uint8", 150)), 100, -100)
+    )
+    assert b_1602.min_value == -100
+    b_542 = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(
+            v1_u8 > (tvm_tirx.ir.IntImm("uint8", 2) - tvm_tirx.ir.IntImm("uint8", 50)), 100, -100
+        )
+    )
+    assert b_542.min_value == -100
+
+    # Inner zero-divisor floormod inside outer floormod must not crash ModularSet.
+    z = tvm_tirx.tirx.Var("z", "int32")
+    ctx_zero = tvm_tirx.sym.ConstraintContext()
+    ctx_zero.append(tvm_tirx.sym.PredicateConstraint(z == 0))
+    analyzer.sync_constraint_context(ctx_zero)
+    b_inner_zero = analyzer.const_int_bound(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.floormod(tvm_tirx.tirx.floormod(x, z), 2) == 0, 100, -100
+        )
+    )
+    assert (b_inner_zero.min_value, b_inner_zero.max_value) == (-100, 100)
+
+
+def test_cast_uint_wraparound_and_binding_let_soundness():
+    an = tvm_tirx.sym.Analyzer()
+    u32 = tvm_tirx.tirx.Var("u32", "uint32")
+    u64 = tvm_tirx.tirx.Var("u64", "uint64")
+    u8 = tvm_tirx.tirx.Var("u8", "uint8")
+    x = tvm_tirx.tirx.Var("x", "int32")
+
+    # Partial-overlap Cast must not clamp out-of-range values.
+    assert not an.can_prove(tvm_tirx.tirx.Cast("int32", u32) >= 0)
+    assert not an.can_prove(
+        tvm_tirx.tirx.Cast("int32", u32) >= 0, tvm_tirx.sym.ProofStrength.SYMBOLIC_BOUND
+    )
+    assert not an.can_prove(
+        tvm_tirx.tirx.Cast("int64", u64) >= tvm_tirx.ir.IntImm("int64", 0)
+    )
+    assert not an.can_prove(
+        u8 >= tvm_tirx.ir.IntImm("uint8", 10), tvm_tirx.sym.ProofStrength.SYMBOLIC_BOUND
+    )
+    b_i8_from_u8 = an.const_int_bound(tvm_tirx.tirx.Cast("int8", u8))
+    assert (b_i8_from_u8.min_value, b_i8_from_u8.max_value) == (-128, 127)
+
+    an_i = tvm_tirx.sym.Analyzer()
+    ctx_i = tvm_tirx.sym.ConstraintContext()
+    ctx_i.append(tvm_tirx.sym.PredicateConstraint(x >= 0))
+    ctx_i.append(tvm_tirx.sym.PredicateConstraint(x <= 200))
+    an_i.sync_constraint_context(ctx_i)
+    b_i8_from_i32 = an_i.const_int_bound(tvm_tirx.tirx.Cast("int8", x))
+    assert (b_i8_from_i32.min_value, b_i8_from_i32.max_value) == (-128, 127)
+
+    # Let and BindingConstraint must not bypass HasPotentiallyNonMonotoneOp in eval_branch.
+    b_let_cast = an.const_int_bound(
+        tvm_tirx.tirx.Let(
+            x,
+            tvm_tirx.tirx.Cast("int32", u32),
+            tvm_tirx.tirx.if_then_else(x < 0, 100, -100),
+        )
+    )
+    assert (b_let_cast.min_value, b_let_cast.max_value) == (-100, 100)
+
+    an_bc = tvm_tirx.sym.Analyzer()
+    ctx_bc = tvm_tirx.sym.ConstraintContext()
+    ctx_bc.append(tvm_tirx.sym.BindingConstraint(x, tvm_tirx.tirx.Cast("int32", u32)))
+    an_bc.sync_constraint_context(ctx_bc)
+    assert not an_bc.can_prove(x >= 0)
+    b_bc_cast = an_bc.const_int_bound(tvm_tirx.tirx.if_then_else(x < 0, 100, -100))
+    assert (b_bc_cast.min_value, b_bc_cast.max_value) == (-100, 100)
+
+    # Unsigned Add/Mul/LShift wraparound in ConstIntBound + Let/BindingConstraint bypass.
+    y = tvm_tirx.tirx.Var("y", "uint8")
+    z = tvm_tirx.tirx.Var("z", "uint8")
+    w = tvm_tirx.tirx.Var("w", "uint8")
+    an_u8 = tvm_tirx.sym.Analyzer()
+    ctx_u8 = tvm_tirx.sym.ConstraintContext()
+    ctx_u8.append(tvm_tirx.sym.PredicateConstraint(u8 >= tvm_tirx.ir.IntImm("uint8", 200)))
+    ctx_u8.append(tvm_tirx.sym.PredicateConstraint(u8 <= tvm_tirx.ir.IntImm("uint8", 250)))
+    an_u8.sync_constraint_context(ctx_u8)
+
+    b_u8_add = an_u8.const_int_bound(u8 + tvm_tirx.ir.IntImm("uint8", 100))
+    assert (b_u8_add.min_value, b_u8_add.max_value) == (0, 255)
+    b_u8_mul = an_u8.const_int_bound(u8 * tvm_tirx.ir.IntImm("uint8", 3))
+    assert (b_u8_mul.min_value, b_u8_mul.max_value) == (0, 255)
+    b_u8_shl = an_u8.const_int_bound(u8 << tvm_tirx.ir.IntImm("uint8", 1))
+    assert (b_u8_shl.min_value, b_u8_shl.max_value) == (0, 255)
+
+    b_let_u8 = an_u8.const_int_bound(
+        tvm_tirx.tirx.Let(
+            y,
+            u8 + tvm_tirx.ir.IntImm("uint8", 100),
+            tvm_tirx.tirx.if_then_else(y < tvm_tirx.ir.IntImm("uint8", 100), 100, -100),
+        )
+    )
+    assert (b_let_u8.min_value, b_let_u8.max_value) == (-100, 100)
+
+    ctx_u8_bc = tvm_tirx.sym.ConstraintContext()
+    ctx_u8_bc.append(tvm_tirx.sym.PredicateConstraint(u8 >= tvm_tirx.ir.IntImm("uint8", 200)))
+    ctx_u8_bc.append(tvm_tirx.sym.PredicateConstraint(u8 <= tvm_tirx.ir.IntImm("uint8", 250)))
+    ctx_u8_bc.append(tvm_tirx.sym.BindingConstraint(y, u8 + tvm_tirx.ir.IntImm("uint8", 100)))
+    ctx_u8_bc.append(tvm_tirx.sym.BindingConstraint(z, u8 * tvm_tirx.ir.IntImm("uint8", 3)))
+    ctx_u8_bc.append(tvm_tirx.sym.BindingConstraint(w, u8 << tvm_tirx.ir.IntImm("uint8", 1)))
+    an_u8_bc = tvm_tirx.sym.Analyzer()
+    an_u8_bc.sync_constraint_context(ctx_u8_bc)
+    for var in (y, z, w):
+        b_bc_u8 = an_u8_bc.const_int_bound(
+            tvm_tirx.tirx.if_then_else(var < tvm_tirx.ir.IntImm("uint8", 100), 100, -100)
+        )
+        assert (b_bc_u8.min_value, b_bc_u8.max_value) == (-100, 100)
+
+    # uint64 wraparound must also fall back to [0, POS_INF].
+    b_u64_add = an.const_int_bound(
+        tvm_tirx.ir.IntImm("uint64", 1 << 63) + tvm_tirx.ir.IntImm("uint64", 1 << 63)
+    )
+    assert (b_u64_add.min_value, b_u64_add.max_value) == (0, POS_INF)
+
+    # RShift with negative or oversized shift bounds must return Everything(dtype).
+    v32 = tvm_tirx.tirx.Var("v32", "int32")
+    e_rshift = tvm_tirx.ir.IntImm("int32", -65) >> (v32 >> 28)
+    b_rshift = an.const_int_bound(e_rshift)
+    assert b_rshift.min_value <= -33
+    assert (b_rshift.min_value, b_rshift.max_value) == (-(1 << 31), (1 << 31) - 1)
+    assert not an.can_prove(e_rshift >= -1)
+    assert not an.can_prove(tvm_tirx.tirx.EQ(e_rshift, -1))
+    assert an.simplify(tvm_tirx.tirx.if_then_else(e_rshift < -1, 100, -100)) != -100
+
+    # ModularSet -> ConstIntBound must respect uint wraparound and narrowing casts.
+    b_u32_tmod = an.const_int_bound(
+        tvm_tirx.tirx.truncmod(
+            tvm_tirx.ir.IntImm("uint32", 7) - tvm_tirx.ir.IntImm("uint32", 9),
+            tvm_tirx.ir.IntImm("uint32", 9),
+        )
+    )
+    assert (b_u32_tmod.min_value, b_u32_tmod.max_value) == (2, 2)
+    b_u8_tmod = an.const_int_bound(
+        tvm_tirx.tirx.truncmod(
+            tvm_tirx.tirx.Cast("uint8", tvm_tirx.ir.IntImm("int64", -1)),
+            tvm_tirx.ir.IntImm("uint8", 10),
+        )
+    )
+    assert (b_u8_tmod.min_value, b_u8_tmod.max_value) == (5, 5)
+    b_u32_big = an.const_int_bound(
+        tvm_tirx.tirx.truncmod(
+            tvm_tirx.ir.IntImm("uint32", 6036)
+            + tvm_tirx.ir.IntImm("uint32", 4294967295) * tvm_tirx.ir.IntImm("uint32", 8686),
+            tvm_tirx.ir.IntImm("uint32", 2147483647),
+        )
+    )
+    assert (b_u32_big.min_value, b_u32_big.max_value) == (2147480999, 2147480999)
 
 
 if __name__ == "__main__":

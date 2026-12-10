@@ -34,6 +34,7 @@
 #include <tvm/sym/iter_affine_map.h>
 
 #include <algorithm>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -71,11 +72,15 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 }
 
 IntervalSet Intersect(AnalyzerObj* analyzer, IntervalSet a, IntervalSet b) {
+  if (a->IsEmpty() || b->IsEmpty()) {
+    return IntervalSet::Empty();
+  }
   PrimExpr max_value = min(a->max_value, b->max_value);
   PrimExpr min_value = max(a->min_value, b->min_value);
   PrimType max_ty = max_value.ty();
   PrimType min_ty = min_value.ty();
-  if (max_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+  if (!prim::is_pos_inf(max_value) && !prim::is_neg_inf(min_value) &&
+      max_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
       min_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
       analyzer->CanProve(max_value < min_value)) {
     return IntervalSet::Empty();
@@ -145,13 +150,39 @@ inline IntervalSet Combine(AnalyzerObj* analyzer, IntervalSet a, IntervalSet b, 
 }
 
 template <>
-inline IntervalSet Combine<prim::Add>(AnalyzerObj* analyer, IntervalSet a, IntervalSet b,
-                                      const prim::AddObj* /* op */) {
+inline IntervalSet Combine<prim::Add>(AnalyzerObj* analyzer, IntervalSet a, IntervalSet b,
+                                      const prim::AddObj* op) {
   if (a->IsSinglePoint() && b->IsSinglePoint()) {
     return IntervalSet::SinglePoint(a->min_value + b->min_value);
   }
   if (a->IsEmpty()) return a;
   if (b->IsEmpty()) return b;
+  if (op != nullptr) {
+    PrimType dtype = op->ty.template as_or_throw<PrimType>();
+    if (dtype.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+      if (!a->HasLowerBound() || !a->HasUpperBound() || !b->HasLowerBound() ||
+          !b->HasUpperBound()) {
+        return IntervalSet::Everything();
+      }
+      ConstIntBound ba_lo = analyzer->const_int_bound(a->min_value);
+      ConstIntBound ba_hi = analyzer->const_int_bound(a->max_value);
+      ConstIntBound bb_lo = analyzer->const_int_bound(b->min_value);
+      ConstIntBound bb_hi = analyzer->const_int_bound(b->max_value);
+      if (ba_lo->min_value > ba_hi->max_value || bb_lo->min_value > bb_hi->max_value ||
+          ba_lo->min_value < 0 || bb_lo->min_value < 0 ||
+          ba_hi->max_value == ConstIntBound::kPosInf ||
+          bb_hi->max_value == ConstIntBound::kPosInf) {
+        return IntervalSet::Everything();
+      }
+      uint64_t a_u = static_cast<uint64_t>(ba_hi->max_value);
+      uint64_t b_u = static_cast<uint64_t>(bb_hi->max_value);
+      uint64_t max_u = dtype.bits() >= 64 ? std::numeric_limits<uint64_t>::max()
+                                          : (uint64_t{1} << dtype.bits()) - 1;
+      if (a_u > max_u || b_u > max_u - a_u) {
+        return IntervalSet::Everything();
+      }
+    }
+  }
   PrimExpr min_value =
       a->HasLowerBound() && b->HasLowerBound() ? a->min_value + b->min_value : prim::neg_inf();
   PrimExpr max_value =
@@ -160,13 +191,34 @@ inline IntervalSet Combine<prim::Add>(AnalyzerObj* analyer, IntervalSet a, Inter
 }
 
 template <>
-inline IntervalSet Combine<prim::Sub>(AnalyzerObj* analyer, IntervalSet a, IntervalSet b,
-                                      const prim::SubObj* /* op */) {
+inline IntervalSet Combine<prim::Sub>(AnalyzerObj* analyzer, IntervalSet a, IntervalSet b,
+                                      const prim::SubObj* op) {
   if (a->IsSinglePoint() && b->IsSinglePoint()) {
     return IntervalSet::SinglePoint(a->min_value - b->min_value);
   }
   if (a->IsEmpty()) return a;
   if (b->IsEmpty()) return b;
+  if (op != nullptr) {
+    PrimType dtype = op->ty.template as_or_throw<PrimType>();
+    if (dtype.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+      if (!a->HasLowerBound() || !a->HasUpperBound() || !b->HasLowerBound() ||
+          !b->HasUpperBound()) {
+        return IntervalSet::Everything();
+      }
+      ConstIntBound ba_lo = analyzer->const_int_bound(a->min_value);
+      ConstIntBound ba_hi = analyzer->const_int_bound(a->max_value);
+      ConstIntBound bb_lo = analyzer->const_int_bound(b->min_value);
+      ConstIntBound bb_hi = analyzer->const_int_bound(b->max_value);
+      bool no_wrap = ba_lo->min_value <= ba_hi->max_value && bb_lo->min_value <= bb_hi->max_value &&
+                     ba_lo->min_value >= 0 && bb_lo->min_value >= 0 &&
+                     ba_hi->max_value < ConstIntBound::kPosInf &&
+                     bb_hi->max_value < ConstIntBound::kPosInf &&
+                     ba_lo->min_value >= bb_hi->max_value;
+      if (!no_wrap && !analyzer->CanProve(a->min_value >= b->max_value)) {
+        return IntervalSet::Everything();
+      }
+    }
+  }
   PrimExpr min_value =
       a->HasLowerBound() && b->HasUpperBound() ? a->min_value - b->max_value : prim::neg_inf();
   PrimExpr max_value =
@@ -176,7 +228,7 @@ inline IntervalSet Combine<prim::Sub>(AnalyzerObj* analyer, IntervalSet a, Inter
 
 template <>
 inline IntervalSet Combine<prim::Mul>(AnalyzerObj* analyzer, IntervalSet a, IntervalSet b,
-                                      const prim::MulObj* /* op */) {
+                                      const prim::MulObj* op) {
   if (a->IsSinglePoint() && b->IsSinglePoint()) {
     return IntervalSet::SinglePoint(a->min_value * b->min_value);
   }
@@ -188,6 +240,30 @@ inline IntervalSet Combine<prim::Mul>(AnalyzerObj* analyzer, IntervalSet a, Inte
   if (b->IsSinglePoint()) {
     if (IsZero(b->min_value)) return b;
     if (IsOne(b->min_value)) return a;
+    if (op != nullptr) {
+      PrimType dtype = op->ty.template as_or_throw<PrimType>();
+      if (dtype.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+        if (!a->HasLowerBound() || !a->HasUpperBound()) {
+          return IntervalSet::Everything();
+        }
+        ConstIntBound ba_lo = analyzer->const_int_bound(a->min_value);
+        ConstIntBound ba_hi = analyzer->const_int_bound(a->max_value);
+        ConstIntBound bb = analyzer->const_int_bound(b->min_value);
+        if (ba_lo->min_value > ba_hi->max_value || bb->min_value > bb->max_value ||
+            ba_lo->min_value < 0 || bb->min_value < 0 ||
+            ba_hi->max_value == ConstIntBound::kPosInf || bb->max_value == ConstIntBound::kPosInf) {
+          return IntervalSet::Everything();
+        }
+        uint64_t a_u = static_cast<uint64_t>(ba_hi->max_value);
+        uint64_t b_u = static_cast<uint64_t>(bb->max_value);
+        uint64_t max_u = dtype.bits() >= 64 ? std::numeric_limits<uint64_t>::max()
+                                            : (uint64_t{1} << dtype.bits()) - 1;
+        if (b_u > 0 && a_u > max_u / b_u) {
+          return IntervalSet::Everything();
+        }
+        return IntervalSet(a->min_value * b->min_value, a->max_value * b->min_value);
+      }
+    }
     if (analyzer->CanProveGreaterEqual(b->min_value, 0)) {
       PrimExpr min_value = a->HasLowerBound() ? a->min_value * b->min_value : prim::neg_inf();
       PrimExpr max_value = a->HasUpperBound() ? a->max_value * b->min_value : prim::pos_inf();
@@ -254,14 +330,45 @@ inline IntervalSet Combine<prim::Mod>(AnalyzerObj* analyzer, IntervalSet a, Inte
     if (IsZero(divisor)) {
       TVM_FFI_THROW(InternalError) << "Modular by zero in CombineInterval Mod";
     }
-    // We need to add more bound constraints throughout the code.
-    // The logic below assumes a is non-negative, which usually
-    // is the case of our application.
-    // TODO(tqchen): add bound constraints for a.
-    if (analyzer->CanProveGreaterEqual(divisor, 0)) {
+    if (op != nullptr &&
+        op->ty.template as_or_throw<PrimType>().MatchesCode(DLDataTypeCode::kDLUInt)) {
       return IntervalSet(IntImm(divisor.ty(), 0), divisor - 1);
-    } else {
-      PrimExpr bound = prim::IntegerAbs(divisor) - 1;
+    }
+    if (analyzer->CanProveGreaterEqual(divisor, 1)) {
+      if (a->HasLowerBound() && analyzer->CanProveGreaterEqual(a->min_value, 0)) {
+        return IntervalSet(IntImm(divisor.ty(), 0), divisor - 1);
+      }
+      if (a->HasUpperBound() && analyzer->CanProveLess(a->max_value, 1)) {
+        return IntervalSet(-(divisor - 1), IntImm(divisor.ty(), 0));
+      }
+      PrimExpr bound = divisor - 1;
+      return IntervalSet(-bound, bound);
+    }
+    if (const auto* imm = divisor.as<IntImmObj>()) {
+      ffi::BigInt abs_div = imm->value < 0 ? -imm->value : imm->value;
+      ffi::BigInt max_abs = abs_div - 1;
+      PrimType div_ty = divisor.ty();
+      if (!prim::detail::IsRepresentable(max_abs, div_ty) ||
+          !prim::detail::IsRepresentable(-max_abs, div_ty)) {
+        return IntervalSet::Everything();
+      }
+      PrimExpr bound = IntImm(div_ty, max_abs);
+      if (a->HasLowerBound() && analyzer->CanProveGreaterEqual(a->min_value, 0)) {
+        return IntervalSet(IntImm(div_ty, 0), bound);
+      }
+      if (a->HasUpperBound() && analyzer->CanProveLess(a->max_value, 1)) {
+        return IntervalSet(-bound, IntImm(div_ty, 0));
+      }
+      return IntervalSet(-bound, bound);
+    }
+    if (analyzer->CanProveGreaterEqual(-divisor, 1)) {
+      PrimExpr bound = (-divisor) - 1;
+      if (a->HasLowerBound() && analyzer->CanProveGreaterEqual(a->min_value, 0)) {
+        return IntervalSet(IntImm(divisor.ty(), 0), bound);
+      }
+      if (a->HasUpperBound() && analyzer->CanProveLess(a->max_value, 1)) {
+        return IntervalSet(-bound, IntImm(divisor.ty(), 0));
+      }
       return IntervalSet(-bound, bound);
     }
   }
@@ -401,6 +508,39 @@ IntervalSet ToIntervalSet(IntSet set) {
   return IntervalSet::Everything();
 }
 
+std::vector<std::pair<Var, IntSet>> DetectIntSetBoundInfo(const PrimExpr& constraint) {
+  PVar<Var> x;
+  PVar<PrimExpr> limit;
+
+  std::vector<std::pair<Var, IntSet>> bounds;
+  for (const PrimExpr& subconstraint : ExtractConstraints(constraint)) {
+    if ((x <= limit).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval())});
+    } else if ((x < limit).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval() - 1)});
+    } else if ((x >= limit).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval(), prim::pos_inf())});
+    } else if ((x > limit).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval() + 1, prim::pos_inf())});
+    } else if ((x == limit).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::SinglePoint(limit.Eval())});
+    }
+
+    if ((limit >= x).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval())});
+    } else if ((limit > x).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval() - 1)});
+    } else if ((limit <= x).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval(), prim::pos_inf())});
+    } else if ((limit < x).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval() + 1, prim::pos_inf())});
+    } else if ((limit == x).Match(subconstraint)) {
+      bounds.push_back({x.Eval(), IntSet::SinglePoint(limit.Eval())});
+    }
+  }
+  return bounds;
+}
+
 // Simplified version of int set evaluator that operates on IntervalSet
 // We might use better set analysis in the future to replace the intervalset.
 class IntervalSetEvaluator : public tvm::ExprFunctor<IntervalSet(const Expr&)> {
@@ -416,6 +556,7 @@ class IntervalSetEvaluator : public tvm::ExprFunctor<IntervalSet(const Expr&)> {
   IntervalSet Eval(const PrimExpr& val) { return this->Dispatch(val); }
   // evaluate and relax the set
   IntervalSet Eval(IntervalSet val) {
+    if (val->IsEmpty()) return val;
     // avoid recursive indefinite recursive expansion.
     if (static_cast<size_t>(recur_depth_) >= dom_map_.size()) return val;
     ++recur_depth_;
@@ -452,15 +593,19 @@ class IntervalSetEvaluator : public tvm::ExprFunctor<IntervalSet(const Expr&)> {
 
     values.push_back((*it).second);
 
-    IntSet intersection = [&]() {
+    IntervalSet res = [&]() {
       if (values.size() == 1) {
-        return values.front();
-      } else {
-        return Intersect(values);
+        return ToIntervalSet(values.front());
       }
+      IntervalSet acc = ToIntervalSet(values[0]);
+      for (size_t i = 1; i < values.size(); ++i) {
+        acc = Intersect(analyzer_, acc, ToIntervalSet(values[i]));
+      }
+      if (!acc->IsEmpty()) {
+        acc = IntervalSet(analyzer_->Simplify(acc->min_value), analyzer_->Simplify(acc->max_value));
+      }
+      return acc;
     }();
-
-    IntervalSet res = ToIntervalSet(intersection);
     if (res->min_value.same_as(var) && res->max_value.same_as(var)) {
       return res;
     }
@@ -576,18 +721,41 @@ class IntervalSetEvaluator : public tvm::ExprFunctor<IntervalSet(const Expr&)> {
   IntervalSet Dispatch_(const prim::CastObj* op) final {
     if (!CheckIntegerOrBoolType(op)) return IntervalSet::Everything();
     IntervalSet value_set = this->Eval(op->value);
+    PrimType dst_ty = op->ty.as_or_throw<PrimType>();
     // short cut for the int set.
     if (value_set->min_value.same_as(value_set->max_value)) {
       if (value_set->IsEmpty()) return value_set;
-      return IntervalSet::SinglePoint(
-          prim::cast(value_set->min_value, op->ty.as_or_throw<PrimType>()));
+      return IntervalSet::SinglePoint(prim::cast(value_set->min_value, dst_ty));
     }
-    PrimExpr min_value = value_set->HasLowerBound()
-                             ? prim::cast(value_set->min_value, op->ty.as_or_throw<PrimType>())
-                             : prim::neg_inf();
-    PrimExpr max_value = value_set->HasUpperBound()
-                             ? prim::cast(value_set->max_value, op->ty.as_or_throw<PrimType>())
-                             : prim::pos_inf();
+    PrimType src_ty = op->value.ty();
+    bool safe_int_widen =
+        src_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+        dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+        ((src_ty.code() == dst_ty.code() && dst_ty.bits() >= src_ty.bits()) ||
+         (src_ty.MatchesCode(DLDataTypeCode::kDLUInt) &&
+          dst_ty.MatchesCode(DLDataTypeCode::kDLInt) && dst_ty.bits() > src_ty.bits()));
+    bool safe_bool_to_int = src_ty.MatchesCode(DLDataTypeCode::kDLBool) &&
+                            dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                            (dst_ty.MatchesCode(DLDataTypeCode::kDLUInt) || dst_ty.bits() >= 2);
+    bool representable_const = false;
+    if (!safe_int_widen && !safe_bool_to_int &&
+        src_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+        dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+        value_set->HasLowerBound() && value_set->HasUpperBound()) {
+      if (const auto *lo = value_set->min_value.as<IntImmObj>(),
+          *hi = value_set->max_value.as<IntImmObj>();
+          lo && hi) {
+        representable_const = prim::detail::IsRepresentable(lo->value, dst_ty) &&
+                              prim::detail::IsRepresentable(hi->value, dst_ty);
+      }
+    }
+    if (!safe_int_widen && !safe_bool_to_int && !representable_const) {
+      return IntervalSet::Everything();
+    }
+    PrimExpr min_value =
+        value_set->HasLowerBound() ? prim::cast(value_set->min_value, dst_ty) : prim::neg_inf();
+    PrimExpr max_value =
+        value_set->HasUpperBound() ? prim::cast(value_set->max_value, dst_ty) : prim::pos_inf();
     return IntervalSet(min_value, max_value);
   }
 
@@ -613,7 +781,86 @@ class IntervalSetEvaluator : public tvm::ExprFunctor<IntervalSet(const Expr&)> {
     return IntervalSet::SinglePoint(ffi::GetRef<PrimExpr>(op));
   }
 
-  IntervalSet Dispatch_(const CallObj* op) final { return IntervalSet::Everything(); }
+  IntervalSet Dispatch_(const CallObj* op) final {
+    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3) {
+      if (!CheckIntegerOrBoolType(op)) return IntervalSet::Everything();
+      PrimExpr cond = op->args[0].as_or_throw<PrimExpr>();
+      PrimExpr true_val = op->args[1].as_or_throw<PrimExpr>();
+      PrimExpr false_val = op->args[2].as_or_throw<PrimExpr>();
+      if (prim::IsOne(cond)) return this->Eval(true_val);
+      if (prim::IsZero(cond)) return this->Eval(false_val);
+      if (cond.ty().IsScalar() && cond.ty().MatchesCode(DLDataTypeCode::kDLBool) &&
+          SideEffect(cond) <= CallEffectKind::kPure) {
+        auto eval_branch = [&](const PrimExpr& branch_expr, const PrimExpr& pred) {
+          if (prim::IsZero(pred) || IsExprFalseUnderDomain(pred)) {
+            return IntervalSet::Empty();
+          }
+          std::vector<PrimExpr> safe_conjs;
+          for (const PrimExpr& conj : ExtractConstraints(pred, false)) {
+            if (prim::IsZero(conj)) {
+              return IntervalSet::Empty();
+            }
+            if (!detail::HasPotentiallyNonMonotoneOp(conj, analyzer_)) {
+              safe_conjs.push_back(conj);
+            }
+          }
+          if (safe_conjs.empty()) {
+            return this->Eval(branch_expr);
+          }
+          detail::TempConstraintScope frame(analyzer_);
+          size_t before = detail::TempConstraintScope::Query(analyzer_).size();
+          for (const PrimExpr& conj : safe_conjs) {
+            frame.AddPredicate(conj);
+          }
+          const auto& query_facts = detail::TempConstraintScope::Query(analyzer_);
+          std::vector<std::pair<Var, IntSet>> branch_constraints;
+          if (dom_constraints_) {
+            branch_constraints = *dom_constraints_;
+          }
+          std::vector<Var> added_vars;
+          for (size_t i = before; i < query_facts.size(); ++i) {
+            if (const auto* p = query_facts[i].as<PredicateConstraintObj>()) {
+              if (detail::HasPotentiallyNonMonotoneOp(p->condition, analyzer_)) continue;
+              if (prim::IsZero(p->condition)) {
+                return IntervalSet::Empty();
+              }
+              auto bounds = DetectIntSetBoundInfo(p->condition);
+              for (const auto& kv : bounds) {
+                if (detail::HasPotentiallyNonMonotoneOp(kv.second.min(), analyzer_) ||
+                    detail::HasPotentiallyNonMonotoneOp(kv.second.max(), analyzer_)) {
+                  continue;
+                }
+                added_vars.push_back(kv.first);
+                branch_constraints.push_back(kv);
+              }
+            }
+          }
+          auto saved_memo = std::move(relax_memo_);
+          relax_memo_.clear();
+          const auto* saved_constraints = dom_constraints_;
+          dom_constraints_ = &branch_constraints;
+          bool empty_branch = false;
+          for (const Var& v : added_vars) {
+            if (dom_map_.find(v) != dom_map_.end() && this->Dispatch(v)->IsEmpty()) {
+              empty_branch = true;
+              break;
+            }
+          }
+          IntervalSet res = empty_branch ? IntervalSet::Empty() : this->Eval(branch_expr);
+          dom_constraints_ = saved_constraints;
+          relax_memo_ = std::move(saved_memo);
+          return res;
+        };
+        IntervalSet true_set = eval_branch(true_val, cond);
+        IntervalSet false_set = eval_branch(false_val, prim::Not(cond));
+        return Union(analyzer_, false_set, true_set);
+      }
+      IntervalSet true_set = this->Eval(true_val);
+      IntervalSet false_set = this->Eval(false_val);
+      return Union(analyzer_, false_set, true_set);
+    }
+    return IntervalSet::Everything();
+  }
 
   IntervalSet DispatchDefault_(const ffi::Object* op) final {
     DLOG(WARNING) << "cannot evaluate set type " << op->GetTypeKey();
@@ -633,6 +880,158 @@ class IntervalSetEvaluator : public tvm::ExprFunctor<IntervalSet(const Expr&)> {
   // whether set is exactly single point that equals value.
   bool MatchPoint(const IntervalSet& set, const PrimExpr& value) const {
     return set->min_value.same_as(value) && set->max_value.same_as(value);
+  }
+
+  bool IsExprFalseUnderDomain(const PrimExpr& expr) {
+    if (prim::IsZero(expr)) return true;
+    if (dom_map_.empty() && (!dom_constraints_ || dom_constraints_->empty())) {
+      return false;
+    }
+
+    // Evaluate falsity in a temporary scope populated with relevant domain
+    // bounds so RewriteSimplifier and ConstIntBound perform sound checks
+    // without polluting the outer branch scope or relying on IntervalSet
+    // wraparound/Cast/Mod relaxations.
+    detail::TempConstraintScope dom_scope(analyzer_);
+    std::unordered_set<const VarObj*> visited_vars;
+    std::vector<Var> worklist;
+    auto collect_vars = [&](const PrimExpr& e) {
+      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+          e, [&](const Var& var) -> ffi::Expected<ffi::WalkResult> {
+            if (visited_vars.insert(var.get()).second) {
+              worklist.push_back(var);
+            }
+            return ffi::WalkResult::Advance();
+          });
+    };
+    auto add_interval_bound = [&](const Var& v, const IntSet& set) {
+      auto opt_v_expr = v.as<PrimExpr>();
+      if (!opt_v_expr.has_value()) return;
+      PrimExpr v_expr = *opt_v_expr;
+      PrimType v_ty = v_expr.ty();
+      if (!v_ty.IsScalar() || !v_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
+        return;
+      }
+      const auto* iset = set.as<IntervalSetObj>();
+      if (!iset || iset->IsEmpty() || iset->IsEverything()) return;
+      auto align_to_var_ty = [&](const PrimExpr& bound) -> ffi::Optional<PrimExpr> {
+        if (prim::is_pos_inf(bound) || prim::is_neg_inf(bound)) return std::nullopt;
+        if (SideEffect(bound) > CallEffectKind::kPure) return std::nullopt;
+        if (const auto* imm = bound.as<IntImmObj>()) {
+          if (!prim::detail::IsRepresentable(imm->value, v_ty)) return std::nullopt;
+          return IntImm(v_ty, imm->value);
+        }
+        if (bound.ty() == v_ty && !bound.same_as(v_expr) &&
+            !detail::HasPotentiallyNonMonotoneOp(bound, analyzer_)) {
+          collect_vars(bound);
+          return bound;
+        }
+        return std::nullopt;
+      };
+      if (iset->IsSinglePoint()) {
+        if (auto pt = align_to_var_ty(iset->min_value)) {
+          dom_scope.AddPredicate(v_expr == *pt);
+        }
+        return;
+      }
+      if (iset->HasLowerBound()) {
+        if (auto lo = align_to_var_ty(iset->min_value)) {
+          dom_scope.AddPredicate(v_expr >= *lo);
+        }
+      }
+      if (iset->HasUpperBound()) {
+        if (auto hi = align_to_var_ty(iset->max_value)) {
+          dom_scope.AddPredicate(v_expr <= *hi);
+        }
+      }
+    };
+
+    collect_vars(expr);
+    for (size_t idx = 0; idx < worklist.size(); ++idx) {
+      const Var& v = worklist[idx];
+      if (auto it = dom_map_.find(v); it != dom_map_.end()) {
+        add_interval_bound(v, (*it).second);
+      }
+      if (dom_constraints_) {
+        for (const auto& kv : *dom_constraints_) {
+          if (kv.first.same_as(v)) {
+            add_interval_bound(v, kv.second);
+          }
+        }
+      }
+    }
+
+    auto is_finite = [](int64_t val) {
+      return val > ConstIntBound::kNegInf + 1 && val < ConstIntBound::kPosInf - 1;
+    };
+    auto check_cmp_bounds = [&](const PrimExpr& lhs, const PrimExpr& rhs, auto pred_fn) -> bool {
+      if (!lhs.ty().IsScalar() || !rhs.ty().IsScalar() ||
+          !lhs.ty().MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) ||
+          !rhs.ty().MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
+        return false;
+      }
+      ConstIntBound a = analyzer_->const_int_bound(lhs);
+      ConstIntBound b = analyzer_->const_int_bound(rhs);
+      if (a->min_value > a->max_value || b->min_value > b->max_value) return false;
+      return pred_fn(a, b);
+    };
+
+    for (const PrimExpr& conj : ExtractConstraints(expr, false)) {
+      if (prim::IsZero(conj)) return true;
+      if (detail::HasPotentiallyNonMonotoneOp(conj, analyzer_)) continue;
+      PrimExpr simplified = analyzer_->rewrite_simplify(conj);
+      if (prim::IsZero(simplified)) return true;
+      for (const PrimExpr& sub : ExtractConstraints(simplified, false)) {
+        if (prim::IsZero(sub)) return true;
+        if (detail::HasPotentiallyNonMonotoneOp(sub, analyzer_)) continue;
+        if (const auto* lt = sub.as<prim::LTObj>()) {
+          if (check_cmp_bounds(lt->a, lt->b, [&](const ConstIntBound& a, const ConstIntBound& b) {
+                return is_finite(a->min_value) && is_finite(b->max_value) &&
+                       a->min_value >= b->max_value;
+              })) {
+            return true;
+          }
+        } else if (const auto* le = sub.as<prim::LEObj>()) {
+          if (check_cmp_bounds(le->a, le->b, [&](const ConstIntBound& a, const ConstIntBound& b) {
+                return is_finite(a->min_value) && is_finite(b->max_value) &&
+                       a->min_value > b->max_value;
+              })) {
+            return true;
+          }
+        } else if (const auto* gt = sub.as<prim::GTObj>()) {
+          if (check_cmp_bounds(gt->a, gt->b, [&](const ConstIntBound& a, const ConstIntBound& b) {
+                return is_finite(a->max_value) && is_finite(b->min_value) &&
+                       a->max_value <= b->min_value;
+              })) {
+            return true;
+          }
+        } else if (const auto* ge = sub.as<prim::GEObj>()) {
+          if (check_cmp_bounds(ge->a, ge->b, [&](const ConstIntBound& a, const ConstIntBound& b) {
+                return is_finite(a->max_value) && is_finite(b->min_value) &&
+                       a->max_value < b->min_value;
+              })) {
+            return true;
+          }
+        } else if (const auto* eq = sub.as<prim::EQObj>()) {
+          if (check_cmp_bounds(eq->a, eq->b, [&](const ConstIntBound& a, const ConstIntBound& b) {
+                return (is_finite(a->max_value) && is_finite(b->min_value) &&
+                        a->max_value < b->min_value) ||
+                       (is_finite(a->min_value) && is_finite(b->max_value) &&
+                        a->min_value > b->max_value);
+              })) {
+            return true;
+          }
+        } else if (const auto* ne = sub.as<prim::NEObj>()) {
+          if (check_cmp_bounds(ne->a, ne->b, [&](const ConstIntBound& a, const ConstIntBound& b) {
+                return is_finite(a->min_value) && a->min_value == a->max_value &&
+                       b->min_value == b->max_value && a->min_value == b->min_value;
+              })) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   template <typename TOp, typename T>
@@ -783,36 +1182,7 @@ void IntSetAnalyzer::Impl::IngestBinding(const Var& var, const PrimExpr& expr, b
 
 std::vector<std::pair<Var, IntSet>> IntSetAnalyzer::Impl::DetectBoundInfo(
     const PrimExpr& constraint) {
-  PVar<Var> x;
-  PVar<PrimExpr> limit;
-
-  std::vector<std::pair<Var, IntSet>> bounds;
-  for (const PrimExpr& subconstraint : ExtractConstraints(constraint)) {
-    if ((x <= limit).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval())});
-    } else if ((x < limit).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval() - 1)});
-    } else if ((x >= limit).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval(), prim::pos_inf())});
-    } else if ((x > limit).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval() + 1, prim::pos_inf())});
-    } else if ((x == limit).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::SinglePoint(limit.Eval())});
-    }
-
-    if ((limit >= x).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval())});
-    } else if ((limit > x).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(prim::neg_inf(), limit.Eval() - 1)});
-    } else if ((limit <= x).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval(), prim::pos_inf())});
-    } else if ((limit < x).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::Interval(limit.Eval() + 1, prim::pos_inf())});
-    } else if ((limit == x).Match(subconstraint)) {
-      bounds.push_back({x.Eval(), IntSet::SinglePoint(limit.Eval())});
-    }
-  }
-  return bounds;
+  return DetectIntSetBoundInfo(constraint);
 }
 
 void IntSetAnalyzer::IngestPredicate(const PrimExpr& constraint) {

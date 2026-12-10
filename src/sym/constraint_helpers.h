@@ -24,12 +24,16 @@
 #ifndef TVM_SYM_CONSTRAINT_HELPERS_H_
 #define TVM_SYM_CONSTRAINT_HELPERS_H_
 
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ir/prim/expr.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/with_context.h>
 #include <tvm/sym/analyzer.h>
 
 #include <cstdint>
+#include <functional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tvm {
@@ -149,6 +153,26 @@ class TempConstraintScope {
   static const std::vector<Constraint>& Query(const AnalyzerObj* analyzer) {
     return analyzer->temp_constraints_;
   }
+  static ffi::Optional<PrimExpr> FindBinding(const AnalyzerObj* analyzer, const Var& var) {
+    if (!analyzer) return std::nullopt;
+    const auto& temp = analyzer->temp_constraints_;
+    for (auto it = temp.rbegin(); it != temp.rend(); ++it) {
+      if (const auto* binding = it->as<BindingConstraintObj>();
+          binding && binding->var.same_as(var)) {
+        return binding->value;
+      }
+    }
+    ffi::Optional<PrimExpr> result;
+    if (analyzer->last_snapshot_.defined()) {
+      analyzer->last_snapshot_->ForEach([&](const Constraint& fact) {
+        if (const auto* binding = fact.as<BindingConstraintObj>();
+            binding && binding->var.same_as(var)) {
+          result = binding->value;
+        }
+      });
+    }
+    return result;
+  }
   void AddPredicate(const PrimExpr& condition) {
     // Normalize against the incoming environment before exposing the new facts.
     for (const PrimExpr& fact : analyzer_->PreparePredicate(condition))
@@ -166,6 +190,102 @@ class TempConstraintScope {
   AnalyzerObj* analyzer_;
   size_t mark_;
 };
+
+inline bool HasPotentiallyNonMonotoneOp(const PrimExpr& expr,
+                                        const AnalyzerObj* analyzer = nullptr) {
+  std::unordered_set<const VarObj*> visited_vars;
+  std::unordered_map<const VarObj*, PrimExpr> let_bindings;
+  std::function<bool(const PrimExpr&)> check = [&](const PrimExpr& cur) -> bool {
+    return ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+               cur,
+               [&](const Expr& node) -> ffi::Expected<ffi::WalkResult> {
+                 if (const auto* let = node.as<prim::LetObj>()) {
+                   if (check(let->value)) {
+                     return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                   }
+                   const VarObj* var_ptr = let->var.get();
+                   auto prev_it = let_bindings.find(var_ptr);
+                   ffi::Optional<PrimExpr> prev_binding;
+                   if (prev_it != let_bindings.end()) {
+                     prev_binding = prev_it->second;
+                   }
+                   bool was_visited = visited_vars.erase(var_ptr) > 0;
+                   let_bindings.insert_or_assign(var_ptr, let->value);
+                   bool body_has = check(let->body);
+                   if (prev_binding.has_value()) {
+                     let_bindings.insert_or_assign(var_ptr, *prev_binding);
+                   } else {
+                     let_bindings.erase(var_ptr);
+                   }
+                   if (was_visited) {
+                     visited_vars.insert(var_ptr);
+                   } else {
+                     visited_vars.erase(var_ptr);
+                   }
+                   if (body_has) {
+                     return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                   }
+                   return ffi::WalkResult::Skip();
+                 } else if (const auto* var_node = node.as<VarObj>()) {
+                   if (visited_vars.insert(var_node).second) {
+                     auto let_it = let_bindings.find(var_node);
+                     if (let_it != let_bindings.end()) {
+                       if (check(let_it->second)) {
+                         return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                       }
+                     } else if (analyzer != nullptr) {
+                       if (auto bound = TempConstraintScope::FindBinding(
+                               analyzer, ffi::GetRef<Var>(var_node))) {
+                         if (check(*bound)) {
+                           return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                         }
+                       }
+                     }
+                   }
+                 } else if (const auto* cast = node.as<prim::CastObj>()) {
+                   PrimType src_ty = cast->value.ty();
+                   PrimType dst_ty = cast->ty.as_or_throw<PrimType>();
+                   bool safe_int_widen =
+                       src_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                       dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                       src_ty.code() == dst_ty.code() && dst_ty.bits() >= src_ty.bits();
+                   bool safe_bool_to_int =
+                       src_ty.MatchesCode(DLDataTypeCode::kDLBool) &&
+                       dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                       (dst_ty.MatchesCode(DLDataTypeCode::kDLUInt) || dst_ty.bits() >= 2);
+                   if (!safe_int_widen && !safe_bool_to_int) {
+                     return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                   }
+                 } else if (node->IsInstance<prim::BitwiseAndObj>() ||
+                            node->IsInstance<prim::BitwiseOrObj>() ||
+                            node->IsInstance<prim::BitwiseXorObj>() ||
+                            node->IsInstance<prim::BitwiseNotObj>() ||
+                            node->IsInstance<prim::LShiftObj>() ||
+                            node->IsInstance<prim::RShiftObj>()) {
+                   PrimType ty = static_cast<const ExprObj*>(node.get())->ty.as_or_throw<PrimType>();
+                   if (!ty.MatchesCode(DLDataTypeCode::kDLBool)) {
+                     return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                   }
+                 } else if (const auto* mod = node.as<prim::ModObj>()) {
+                   PrimType ty = mod->ty.as_or_throw<PrimType>();
+                   if (!ty.MatchesCode(DLDataTypeCode::kDLUInt)) {
+                     return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                   }
+                 } else if (!AllowUIntAsIndex::Enabled() &&
+                            (node->IsInstance<prim::AddObj>() ||
+                             node->IsInstance<prim::SubObj>() ||
+                             node->IsInstance<prim::MulObj>())) {
+                   PrimType ty = static_cast<const ExprObj*>(node.get())->ty.as_or_throw<PrimType>();
+                   if (ty.MatchesCode(DLDataTypeCode::kDLUInt)) {
+                     return ffi::WalkResult::Interrupt(ffi::VisitInterrupt(node));
+                   }
+                 }
+                 return ffi::WalkResult::Advance();
+               })
+        .has_value();
+  };
+  return check(expr);
+}
 
 }  // namespace detail
 }  // namespace sym

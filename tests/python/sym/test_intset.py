@@ -502,5 +502,609 @@ def test_estimate_region_accepts_external_analyzer():
     assert not analyzer.can_prove_equal(upper_without_analyzer[0].min_value, 0)
 
 
+def test_if_then_else():
+    ck = IntSetChecker()
+    x = tvm_tirx.tirx.Var("x", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(x > 0, x - 1, x + 1),
+        {x: tvm_tirx.sym.IntervalSet(0, 10)},
+        (0, 9),
+    )
+    # Unreachable branch must not widen or fail.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(x > 20, 100, x),
+        {x: tvm_tirx.sym.IntervalSet(0, 10)},
+        (0, 10),
+    )
+    ext = tvm_tirx.tirx.if_then_else(
+        0 < n, tvm_tirx.tirx.floordiv(tvm_tirx.tirx.min(n, 24) - 1, 16) * 16 + 16, 0
+    )
+    res = ck.analyzer.int_set(ext, {})
+    assert not res.min_value.same_as(tvm_tirx.sym.int_set.neg_inf())
+    assert not res.max_value.same_as(tvm_tirx.sym.int_set.pos_inf())
+    assert ck.analyzer.can_prove(res.max_value <= 32)
+    ck.verify(ext, {n: tvm_tirx.sym.IntervalSet(0, 100)}, (0, 32))
+
+    fa = tvm_tirx.tirx.Var("fa", "float32")
+    fb = tvm_tirx.tirx.Var("fb", "float32")
+    assert ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(x > 0, fa, fb), {x: tvm_tirx.sym.IntervalSet(0, 10)}
+    ).is_everything()
+
+    # Unreachable false branches (via dom_map, ConstraintContext, RangeConstraint) and
+    # folded multi-variable conditions must prune without widening.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(0 < n, n, 1000),
+        {n: tvm_tirx.sym.IntervalSet(1, 16)},
+        (1, 16),
+    )
+    x2 = tvm_tirx.tirx.Var("x2", "int32")
+    y2 = tvm_tirx.tirx.Var("y2", "int32")
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(x2 + y2 > 20, 999, x2),
+        {x2: tvm_tirx.sym.IntervalSet(0, 5), y2: tvm_tirx.sym.IntervalSet(0, 5)},
+        (0, 5),
+    )
+
+    ana_ctx = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    ctx.append(tvm_tirx.sym.PredicateConstraint(n >= 1))
+    ctx.append(tvm_tirx.sym.PredicateConstraint(n <= 16))
+    ana_ctx.sync_constraint_context(ctx)
+    res_n = ana_ctx.int_set(
+        tvm_tirx.tirx.if_then_else(0 < n, n, 1000), {n: tvm_tirx.sym.IntervalSet(1, 16)}
+    )
+    assert ana_ctx.can_prove_equal(res_n.min_value, 1)
+    assert ana_ctx.can_prove_equal(res_n.max_value, 16)
+    res_n_nodom = ana_ctx.int_set(tvm_tirx.tirx.if_then_else(0 < n, n, 1000))
+    assert ana_ctx.can_prove_equal(res_n_nodom.min_value, n)
+    assert ana_ctx.can_prove_equal(res_n_nodom.max_value, n)
+
+    i = tvm_tirx.tirx.Var("i", "int32")
+    ctx_range = tvm_tirx.sym.ConstraintContext()
+    ctx_range.append(tvm_tirx.sym.RangeConstraint(i, tvm_tirx.ir.Range(1, 17)))
+    ana_ctx.sync_constraint_context(ctx_range)
+    res_i = ana_ctx.int_set(
+        tvm_tirx.tirx.if_then_else(i > 0, i, 1000), {i: tvm_tirx.sym.IntervalSet(1, 16)}
+    )
+    assert ana_ctx.can_prove_equal(res_i.min_value, 1)
+    assert ana_ctx.can_prove_equal(res_i.max_value, 16)
+
+    ctx_multi = tvm_tirx.sym.ConstraintContext()
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(x2 >= 0))
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(x2 <= 5))
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(y2 >= 0))
+    ctx_multi.append(tvm_tirx.sym.PredicateConstraint(y2 <= 5))
+    ana_ctx.sync_constraint_context(ctx_multi)
+    res_le = ana_ctx.int_set(
+        tvm_tirx.tirx.if_then_else(x2 <= 10, x2 * 2, -999),
+        {x2: tvm_tirx.sym.IntervalSet(0, 5)},
+    )
+    assert ana_ctx.can_prove_equal(res_le.min_value, 0)
+    assert ana_ctx.can_prove_equal(res_le.max_value, 10)
+    res_sum = ana_ctx.int_set(
+        tvm_tirx.tirx.if_then_else(x2 + y2 > 20, 999, x2),
+        {x2: tvm_tirx.sym.IntervalSet(0, 5), y2: tvm_tirx.sym.IntervalSet(0, 5)},
+    )
+    assert ana_ctx.can_prove_equal(res_sum.min_value, 0)
+    assert ana_ctx.can_prove_equal(res_sum.max_value, 5)
+
+
+def test_if_then_else_soundness_and_pruning():
+    ck = IntSetChecker()
+    u32 = tvm_tirx.tirx.Var("u32", "uint32")
+    u8 = tvm_tirx.tirx.Var("u8", "uint8")
+    x = tvm_tirx.tirx.Var("x", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
+    m = tvm_tirx.tirx.Var("m", "int32")
+
+    # 1. Unsigned addition wraparound must not falsely prune reachable true branch.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            u32 + tvm_tirx.ir.IntImm("uint32", 50) < tvm_tirx.ir.IntImm("uint32", 100),
+            100,
+            -100,
+        ),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967196),
+                tvm_tirx.ir.IntImm("uint32", 4294967295),
+            )
+        },
+        (-100, 100),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            u8 + tvm_tirx.ir.IntImm("uint8", 100) < tvm_tirx.ir.IntImm("uint8", 150),
+            100,
+            -100,
+        ),
+        {
+            u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 150),
+                tvm_tirx.ir.IntImm("uint8", 220),
+            )
+        },
+        (-100, 100),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("int64", u32 + tvm_tirx.ir.IntImm("uint32", 50))
+            < tvm_tirx.ir.IntImm("int64", 100),
+            100,
+            -100,
+        ),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967196),
+                tvm_tirx.ir.IntImm("uint32", 4294967295),
+            )
+        },
+        (-100, 100),
+    )
+
+    # 2. Unsigned subtraction wraparound must not falsely prune reachable true branch.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            u32 - tvm_tirx.ir.IntImm("uint32", 4294967250) > tvm_tirx.ir.IntImm("uint32", 100),
+            100,
+            -100,
+        ),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967200),
+                tvm_tirx.ir.IntImm("uint32", 4294967280),
+            )
+        },
+        (-100, 100),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            u8 - tvm_tirx.ir.IntImm("uint8", 200) > tvm_tirx.ir.IntImm("uint8", 100),
+            100,
+            -100,
+        ),
+        {
+            u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 150),
+                tvm_tirx.ir.IntImm("uint8", 220),
+            )
+        },
+        (-100, 100),
+    )
+
+    # 3. Sign-changing and narrowing casts must not falsely prune reachable branches.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("uint8", x) >= tvm_tirx.ir.IntImm("uint8", 200),
+            100,
+            -100,
+        ),
+        {x: tvm_tirx.sym.IntervalSet(-5, 5)},
+        (-100, 100),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("int32", tvm_tirx.tirx.Cast("uint8", x)) >= 200,
+            100,
+            -100,
+        ),
+        {x: tvm_tirx.sym.IntervalSet(-5, 5)},
+        (-100, 100),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("int8", x) < tvm_tirx.ir.IntImm("int8", 0),
+            100,
+            -100,
+        ),
+        {x: tvm_tirx.sym.IntervalSet(0, 200)},
+        (-100, 100),
+    )
+
+    # 4. Negative-dividend truncmod must not falsely prune reachable branch.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(tvm_tirx.tirx.truncmod(x, 4) < 0, 100, -100),
+        {x: tvm_tirx.sym.IntervalSet(-5, 5)},
+        (-100, 100),
+    )
+
+    # 5. dom_map-only pruning still works for sound integer comparisons.
+    x2 = tvm_tirx.tirx.Var("x2", "int32")
+    y2 = tvm_tirx.tirx.Var("y2", "int32")
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(x2 + y2 > 20, 999, x2),
+        {x2: tvm_tirx.sym.IntervalSet(0, 5), y2: tvm_tirx.sym.IntervalSet(0, 5)},
+        (0, 5),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(0 < n, n, 1000),
+        {n: tvm_tirx.sym.IntervalSet(1, 16)},
+        (1, 16),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(n * m < 0, 999, n),
+        {n: tvm_tirx.sym.IntervalSet(1, 16), m: tvm_tirx.sym.IntervalSet(1, 16)},
+        (1, 16),
+    )
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(n == m, 999, n),
+        {n: tvm_tirx.sym.IntervalSet(0, 5), m: tvm_tirx.sym.IntervalSet(10, 15)},
+        (0, 5),
+    )
+
+    # 6. uint64 bounds above INT64_MAX must not treat pos_inf sentinel as < uint64 bound.
+    u64 = tvm_tirx.tirx.Var("u64", "uint64")
+    res_u64 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(u64 > tvm_tirx.ir.IntImm("uint64", (1 << 63) + 5), 100, -100),
+        {
+            u64: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint64", (1 << 63) + 10),
+                tvm_tirx.ir.IntImm("uint64", (1 << 63) + 20),
+            )
+        },
+    )
+    assert int(ck.analyzer.simplify(res_u64.max_value)) == 100
+
+    # 7. Reviewer r3 Probes (1b, 3, 4b, 7) and Challenger r3 Fuzzer Hits
+    # (REPRO 1, REPRO 4, #484, #300, #301, #603, #1602, #542, #846, #435, #511, #529, #1641).
+    xu = tvm_tirx.tirx.Var("xu", "uint32")
+    # Probe 1b: bounded u32 wraparound in DetectIntSetBoundInfo must not prune true branch.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            xu > u32 + tvm_tirx.ir.IntImm("uint32", 50),
+            tvm_tirx.ir.IntImm("uint32", 100),
+            tvm_tirx.ir.IntImm("uint32", 0),
+        ),
+        {
+            xu: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 10), tvm_tirx.ir.IntImm("uint32", 20)
+            ),
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967196), tvm_tirx.ir.IntImm("uint32", 4294967295)
+            ),
+        },
+        (0, 100),
+    )
+    # Probe 7: unbound u32 wraparound in DetectIntSetBoundInfo must not prune true branch.
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            xu > u32 + tvm_tirx.ir.IntImm("uint32", 50),
+            tvm_tirx.ir.IntImm("uint32", 100),
+            tvm_tirx.ir.IntImm("uint32", 0),
+        ),
+        {
+            xu: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 10), tvm_tirx.ir.IntImm("uint32", 20)
+            )
+        },
+        (0, 100),
+    )
+
+    # Probe 3: ConstraintContext + Cast("int32", Cast("uint8", x)) >= 200
+    an_p3 = tvm_tirx.sym.Analyzer()
+    ctx_p3 = tvm_tirx.sym.ConstraintContext()
+    ctx_p3.append(tvm_tirx.sym.PredicateConstraint(x >= -5))
+    ctx_p3.append(tvm_tirx.sym.PredicateConstraint(x <= 5))
+    an_p3.sync_constraint_context(ctx_p3)
+    res_p3 = an_p3.int_set(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("int32", tvm_tirx.tirx.Cast("uint8", x)) >= 200, 100, -100
+        ),
+        {x: tvm_tirx.sym.IntervalSet(-5, 5)},
+    )
+    assert int(res_p3.min_value) == -100 and int(res_p3.max_value) == 100
+
+    # Probe 4b: ConstraintContext + Cast("int64", u32 + 50) < 100
+    an_p4 = tvm_tirx.sym.Analyzer()
+    ctx_p4 = tvm_tirx.sym.ConstraintContext()
+    ctx_p4.append(tvm_tirx.sym.PredicateConstraint(u32 >= tvm_tirx.ir.IntImm("uint32", 4294967196)))
+    ctx_p4.append(tvm_tirx.sym.PredicateConstraint(u32 <= tvm_tirx.ir.IntImm("uint32", 4294967295)))
+    an_p4.sync_constraint_context(ctx_p4)
+    res_p4 = an_p4.int_set(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Cast("int64", u32 + tvm_tirx.ir.IntImm("uint32", 50))
+            < tvm_tirx.ir.IntImm("int64", 100),
+            100,
+            -100,
+        ),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967196), tvm_tirx.ir.IntImm("uint32", 4294967295)
+            )
+        },
+    )
+    assert int(res_p4.min_value) == -100 and int(res_p4.max_value) == 100
+
+    # REPRO 1 & REPRO 4: Cast("int32", uint32(0xFFFFFFFF)) < 0
+    repro1 = tvm_tirx.tirx.if_then_else(tvm_tirx.tirx.Cast("int32", u32) < 0, 100, -100)
+    res_r1 = ck.analyzer.int_set(
+        repro1,
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 0xFFFFFFFF), tvm_tirx.ir.IntImm("uint32", 0xFFFFFFFF)
+            )
+        },
+    )
+    assert int(ck.analyzer.simplify(res_r1.max_value)) == 100
+    res_r4 = ck.analyzer.int_set(repro1, {x: tvm_tirx.sym.IntervalSet(0, 5)})
+    assert int(ck.analyzer.simplify(res_r4.max_value)) == 100
+
+    # Hit #484: int8 <= Cast("int8", uint32)
+    v2_i8 = tvm_tirx.tirx.Var("v2_int8", "int8")
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(v2_i8 <= tvm_tirx.tirx.Cast("int8", u32), 100, -100),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967196), tvm_tirx.ir.IntImm("uint32", 4294967268)
+            ),
+            v2_i8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("int8", -128), tvm_tirx.ir.IntImm("int8", -97)
+            ),
+        },
+        (-100, 100),
+    )
+
+    # Hit #300: u32 >= Cast("uint32", floordiv(Cast("int64", u32), -1))
+    res_300 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            u32
+            >= tvm_tirx.tirx.Cast(
+                "uint32",
+                tvm_tirx.tirx.floordiv(
+                    tvm_tirx.tirx.Cast("int64", u32), tvm_tirx.ir.IntImm("int64", -1)
+                ),
+            ),
+            100,
+            -100,
+        ),
+        {u32: tvm_tirx.sym.IntervalSet(tvm_tirx.ir.IntImm("uint32", 1), tvm_tirx.ir.IntImm("uint32", 70))},
+    )
+    assert int(res_300.min_value) == -100
+
+    # Hit #301: -1 <= (truncdiv(Cast("int32", u32), 2) & -1)
+    res_301 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            -1 <= (tvm_tirx.tirx.truncdiv(tvm_tirx.tirx.Cast("int32", u32), 2) & -1), 100, -100
+        ),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967286), tvm_tirx.ir.IntImm("uint32", 4294967291)
+            )
+        },
+    )
+    assert int(res_301.min_value) == -100
+
+    # Hit #603: must NOT return Empty() on non-empty domain
+    v0_u8 = tvm_tirx.tirx.Var("v0_u8", "uint8")
+    v2_u8 = tvm_tirx.tirx.Var("v2_u8", "uint8")
+    res_603 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Not(
+                tvm_tirx.tirx.Not(
+                    (tvm_tirx.tirx.truncdiv(v2_u8, v2_u8) | tvm_tirx.ir.IntImm("uint8", 250)) < v0_u8
+                )
+            ),
+            100,
+            -100,
+        ),
+        {
+            v0_u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 150), tvm_tirx.ir.IntImm("uint8", 180)
+            ),
+            v2_u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 240), tvm_tirx.ir.IntImm("uint8", 247)
+            ),
+        },
+    )
+    assert not res_603.is_nothing() and int(res_603.min_value) == -100
+
+    # Hits #1602, #542, #846, #435, #511, #529, #1641
+    res_1602 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(u8 > (u8 | tvm_tirx.ir.IntImm("uint8", 150)), 100, -100),
+        {u8: tvm_tirx.sym.IntervalSet(tvm_tirx.ir.IntImm("uint8", 1), tvm_tirx.ir.IntImm("uint8", 247))},
+    )
+    assert int(res_1602.min_value) == -100
+
+    res_542 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            u8 > (tvm_tirx.ir.IntImm("uint8", 2) - tvm_tirx.ir.IntImm("uint8", 50)), 100, -100
+        ),
+        {u8: tvm_tirx.sym.IntervalSet(tvm_tirx.ir.IntImm("uint8", 1), tvm_tirx.ir.IntImm("uint8", 2))},
+    )
+    assert int(res_542.min_value) == -100
+
+    res_846 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else((tvm_tirx.ir.IntImm("uint32", 0) - u32) >= u32, 100, -100),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 1), tvm_tirx.ir.IntImm("uint32", 54)
+            )
+        },
+    )
+    assert int(res_846.max_value) == 100
+
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(
+            (u32 | (tvm_tirx.ir.IntImm("uint32", 100) ^ tvm_tirx.ir.IntImm("uint32", 0))) != u32,
+            100,
+            -100,
+        ),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 4294967286), tvm_tirx.ir.IntImm("uint32", 4294967290)
+            )
+        },
+        (-100, 100),
+    )
+
+    res_511 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Not(
+                (tvm_tirx.ir.IntImm("uint8", 2) & tvm_tirx.ir.IntImm("uint8", 50))
+                - tvm_tirx.ir.IntImm("uint8", 200)
+                < v0_u8
+            ),
+            100,
+            -100,
+        ),
+        {
+            v0_u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 1), tvm_tirx.ir.IntImm("uint8", 177)
+            )
+        },
+    )
+    assert int(res_511.max_value) == 100
+
+    res_529 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            (
+                (tvm_tirx.ir.IntImm("uint8", 2) * tvm_tirx.ir.IntImm("uint8", 200))
+                | (v0_u8 >> tvm_tirx.ir.IntImm("uint8", 0))
+            )
+            == v0_u8,
+            100,
+            -100,
+        ),
+        {
+            v0_u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 240), tvm_tirx.ir.IntImm("uint8", 249)
+            )
+        },
+    )
+    assert int(res_529.max_value) == 100
+
+    res_1641 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            v2_u8 <= ((u8 | v2_u8) | tvm_tirx.tirx.truncdiv(v2_u8, tvm_tirx.ir.IntImm("uint8", 150))),
+            100,
+            -100,
+        ),
+        {
+            u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 150), tvm_tirx.ir.IntImm("uint8", 167)
+            ),
+            v2_u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 240), tvm_tirx.ir.IntImm("uint8", 254)
+            ),
+        },
+    )
+    assert int(res_1641.max_value) == 100
+
+    # Negative-dividend truncmod comparison must not falsely prune via Combine<Mod>.
+    y = tvm_tirx.tirx.Var("y", "int32")
+    ck.verify(
+        tvm_tirx.tirx.if_then_else(x > tvm_tirx.tirx.truncmod(y, 4), 100, -100),
+        {x: tvm_tirx.sym.IntervalSet(-2, -1), y: tvm_tirx.sym.IntervalSet(-5, 5)},
+        (-100, 100),
+    )
+
+    # Intersect inside Dispatch_(VarObj*) respects z3_default_fallback=False.
+    an_noz3 = tvm_tirx.sym.Analyzer()
+    an_noz3.set_z3_default_fallback(False)
+    res_noz3 = an_noz3.int_set(
+        tvm_tirx.tirx.if_then_else(u8 > (u8 | tvm_tirx.ir.IntImm("uint8", 150)), 100, -100),
+        {u8: tvm_tirx.sym.IntervalSet(tvm_tirx.ir.IntImm("uint8", 1), tvm_tirx.ir.IntImm("uint8", 247))},
+    )
+    assert int(res_noz3.min_value) == -100
+
+    # BindingConstraint with Cast must not bypass HasPotentiallyNonMonotoneOp in eval_branch.
+    an_bc = tvm_tirx.sym.Analyzer()
+    ctx_bc = tvm_tirx.sym.ConstraintContext()
+    ctx_bc.append(tvm_tirx.sym.BindingConstraint(x, tvm_tirx.tirx.Cast("int32", u32)))
+    an_bc.sync_constraint_context(ctx_bc)
+    res_bc = an_bc.int_set(
+        tvm_tirx.tirx.if_then_else(x < 0, 100, -100),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 0xFFFFFFFF), tvm_tirx.ir.IntImm("uint32", 0xFFFFFFFF)
+            )
+        },
+    )
+    assert int(an_bc.simplify(res_bc.max_value)) == 100
+
+    # Non-monotone Cast over an interval must not produce an inverted IntervalSet.
+    cast_set = ck.analyzer.int_set(
+        tvm_tirx.tirx.Cast("int32", u32),
+        {
+            u32: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint32", 0), tvm_tirx.ir.IntImm("uint32", (1 << 32) - 1)
+            )
+        },
+    )
+    assert cast_set.is_everything()
+
+    # #3266: eval_branch InfAwareAdd(kNegInf, kPosInf) ICHECK regression on int64 truncdiv.
+    v0_i64 = tvm_tirx.tirx.Var("v0_i64", "int64")
+    res_3266 = ck.analyzer.int_set(
+        tvm_tirx.tirx.if_then_else(
+            tvm_tirx.tirx.Select(
+                tvm_tirx.tirx.NE(v0_i64, v0_i64), tvm_tirx.ir.IntImm("int64", 100), v0_i64
+            )
+            > tvm_tirx.tirx.truncdiv(v0_i64, tvm_tirx.ir.IntImm("int64", 2)),
+            100,
+            -100,
+        ),
+        {
+            v0_i64: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("int64", -9223372036854775675),
+                tvm_tirx.ir.IntImm("int64", -9223372036854775636),
+            )
+        },
+    )
+    assert int(res_3266.min_value) == -100 and int(res_3266.max_value) == -100
+
+    # Combine<Mod> must preserve negative range when dividend can be negative.
+    i = tvm_tirx.tirx.Var("i", "int32")
+    ck.verify(
+        tirx.truncmod(i - 5, 3),
+        {i: tvm_tirx.sym.IntervalSet(0, 15)},
+        (-2, 2),
+    )
+    v0 = tvm_tirx.tirx.Var("v0", "int32")
+    s_neg_mod = ck.analyzer.int_set(
+        v0 - tirx.truncmod(tirx.min(-2147483648, v0), 12),
+        {v0: tvm_tirx.sym.IntervalSet(-99, -86)},
+    )
+    assert int(ck.analyzer.simplify(s_neg_mod.min_value)) <= -99
+    assert int(ck.analyzer.simplify(s_neg_mod.max_value)) >= -78
+    v0_64 = tvm_tirx.tirx.Var("v0_64", "int64")
+    s_cast_mod = ck.analyzer.int_set(
+        tirx.Cast("uint8", tirx.truncmod(v0_64, tvm_tirx.ir.IntImm("int64", 13))),
+        {v0_64: tvm_tirx.sym.IntervalSet(-10, 10)},
+    )
+    assert s_cast_mod.is_everything()
+
+    # Combine<{Add,Sub,Mul}> must guard kDLUInt wraparound and never emit inverted intervals.
+    s_u8_sub = ck.analyzer.int_set(
+        tirx.Cast("int32", u8 - tvm_tirx.ir.IntImm("uint8", 245)),
+        {
+            u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 191), tvm_tirx.ir.IntImm("uint8", 250)
+            )
+        },
+    )
+    assert s_u8_sub.is_everything() or int(ck.analyzer.simplify(s_u8_sub.max_value)) >= 202
+    s_u8_add = ck.analyzer.int_set(
+        u8 + tvm_tirx.ir.IntImm("uint8", 100),
+        {
+            u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 150), tvm_tirx.ir.IntImm("uint8", 200)
+            )
+        },
+    )
+    assert s_u8_add.is_everything()
+    s_u8_mul = ck.analyzer.int_set(
+        u8 * tvm_tirx.ir.IntImm("uint8", 3),
+        {
+            u8: tvm_tirx.sym.IntervalSet(
+                tvm_tirx.ir.IntImm("uint8", 80), tvm_tirx.ir.IntImm("uint8", 100)
+            )
+        },
+    )
+    assert s_u8_mul.is_everything()
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

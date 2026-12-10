@@ -42,6 +42,7 @@
 #include "const_fold.h"
 #include "constraint_extract.h"
 #include "constraint_helpers.h"
+#include "int_operator.h"
 
 namespace tvm {
 namespace sym {
@@ -2081,15 +2082,17 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(prim::LT ret, InplaceMode in
     auto common_factor = [&]() -> int64_t {
       auto modular_a = analyzer_->modular_set(ret->a);
       auto modular_b = analyzer_->modular_set(ret->b);
-      auto gcd_lhs = std::gcd(modular_a->base, modular_a->coeff);
-      auto gcd_rhs = std::gcd(modular_b->base, modular_b->coeff);
-      return std::gcd(gcd_lhs, gcd_rhs);
+      auto gcd_lhs = ZeroAwareGCD(ffi::BigInt(modular_a->base), ffi::BigInt(modular_a->coeff));
+      auto gcd_rhs = ZeroAwareGCD(ffi::BigInt(modular_b->base), ffi::BigInt(modular_b->coeff));
+      return ZeroAwareGCD(gcd_lhs, gcd_rhs).as<int64_t>().value_or(1);
     }();
-    if (common_factor > 1) {
-      PrimExpr lhs = Mutate(floordiv(ret->a, common_factor), inplace_mode)
-                         .ValueOrUnchanged(floordiv(ret->a, common_factor));
-      PrimExpr rhs = Mutate(floordiv(ret->b, common_factor), inplace_mode)
-                         .ValueOrUnchanged(floordiv(ret->b, common_factor));
+    if (common_factor > 1 && ret->a.ty().IsScalar() &&
+        prim::detail::IsRepresentable(ffi::BigInt(common_factor), ret->a.ty())) {
+      PrimExpr factor = IntImm(ret->a.ty(), common_factor);
+      PrimExpr lhs = Mutate(floordiv(ret->a, factor), inplace_mode)
+                         .ValueOrUnchanged(floordiv(ret->a, factor));
+      PrimExpr rhs = Mutate(floordiv(ret->b, factor), inplace_mode)
+                         .ValueOrUnchanged(floordiv(ret->b, factor));
       if (!contains_floordiv(lhs) && !contains_floordiv(rhs)) {
         return RecursiveRewrite(lhs < rhs, inplace_mode);
       }

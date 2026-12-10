@@ -390,7 +390,9 @@ bool AnalyzerObj::CanProve(const PrimExpr& expr, ProofStrength strength) {
       pos_diff = ptr_ge->a - ptr_ge->b;
       lower_bound = 0;
     }
-    if (pos_diff) {
+    if (pos_diff &&
+        (!pos_diff.value().ty().MatchesCode(DLDataTypeCode::kDLUInt) ||
+         AllowUIntAsIndex::Enabled())) {
       IntSet iset = this->int_set(this->Simplify(pos_diff.value()));
       if (iset.HasLowerBound()) {
         ConstIntBound relaxed_lower_bound = this->const_int_bound(this->Simplify(iset.min()));

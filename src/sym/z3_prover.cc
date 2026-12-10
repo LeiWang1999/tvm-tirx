@@ -764,6 +764,22 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     }
   }
 
+  /// @brief Helper function for binary arithmetic that wraps on unsigned types
+  z3::expr VisitWrappingArith(Z3BinOp arith_op, const ExprObj* op, const PrimExpr& a,
+                              const PrimExpr& b) {
+    if (IsZ3SupportedExpr(a.get()) && IsZ3SupportedExpr(b.get())) {
+      z3::expr res = arith_op(VisitInt(a), VisitInt(b));
+      PrimType ty = op->ty.as_or_throw<PrimType>();
+      if (ty.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+        z3::expr modulus = IntegerValue(*ctx, ffi::BigInt(1) << ty.bits());
+        return z3::mod(res, modulus);
+      }
+      return res;
+    } else {
+      return Create(op);
+    }
+  }
+
   z3::expr Dispatch_(const prim::LetObj* op) override {
     if (!IsZ3SupportedExpr(op->var.get()) || !IsZ3SupportedExpr(op->value.get())) return Create(op);
     z3::expr value = VisitInt(op->value);
@@ -798,9 +814,32 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     return Dispatch(op->body);
   }
   z3::expr Dispatch_(const prim::CastObj* op) override {
-    // if the inner dtype is valid, we just visit it
     if (IsZ3SupportedExpr(op->value.get()) && IsZ3SupportedExpr(op)) {
-      return VisitInt(op->value);
+      PrimType src_ty = op->value.ty();
+      PrimType dst_ty = op->ty.as_or_throw<PrimType>();
+      bool safe_int_widen =
+          src_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+          dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+          src_ty.code() == dst_ty.code() && dst_ty.bits() >= src_ty.bits();
+      bool safe_bool_to_int =
+          src_ty.MatchesCode(DLDataTypeCode::kDLBool) &&
+          dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+          (dst_ty.MatchesCode(DLDataTypeCode::kDLUInt) || dst_ty.bits() >= 2);
+      if (safe_int_widen || safe_bool_to_int) {
+        return VisitInt(op->value);
+      }
+      if (dst_ty.MatchesCode(DLDataTypeCode::kDLBool)) {
+        return VisitBool(op->value);
+      }
+      if (dst_ty.MatchesCode(DLDataTypeCode::kDLUInt)) {
+        z3::expr modulus = IntegerValue(*ctx, ffi::BigInt(1) << dst_ty.bits());
+        return z3::mod(VisitInt(op->value), modulus);
+      }
+      if (dst_ty.MatchesCode(DLDataTypeCode::kDLInt) && dst_ty.bits() >= 2) {
+        z3::expr half = IntegerValue(*ctx, ffi::BigInt(1) << (dst_ty.bits() - 1));
+        return z3::mod(VisitInt(op->value) + half, 2 * half) - half;
+      }
+      return Create(op);
     } else {
       // otherwise, we create a new free z3 variable
       return Create(op);
@@ -839,13 +878,13 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     return z3::ite(b > 0, a % b, -((-a) % b));
   }
   z3::expr Dispatch_(const prim::AddObj* op) override {
-    return VisitArith(z3::operator+, op, op->a, op->b);
+    return VisitWrappingArith(z3::operator+, op, op->a, op->b);
   }
   z3::expr Dispatch_(const prim::SubObj* op) override {
-    return VisitArith(z3::operator-, op, op->a, op->b);
+    return VisitWrappingArith(z3::operator-, op, op->a, op->b);
   }
   z3::expr Dispatch_(const prim::MulObj* op) override {
-    return VisitArith(z3::operator*, op, op->a, op->b);
+    return VisitWrappingArith(z3::operator*, op, op->a, op->b);
   }
   z3::expr Dispatch_(const prim::DivObj* op) override {
     return VisitArith(truncdiv, op, op->a, op->b);
@@ -943,7 +982,10 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
         return signed_value / ctx->int_val(uint64_t{1} << *shift_amount);
       }
     }
-    return VisitShiftOp(z3::ashr, op, a, b);
+    if (a.ty().MatchesCode(DLDataTypeCode::kDLInt)) {
+      return VisitShiftOp(z3::ashr, op, a, b);
+    }
+    return VisitShiftOp(z3::lshr, op, a, b);
   }
 
   z3::expr Dispatch_(const CallObj* op) override {
@@ -965,8 +1007,10 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     unsigned bit_width = std::max(a.ty().bits(), b.ty().bits());
 
     if (IsZ3SupportedExpr(a.get()) && IsZ3SupportedExpr(b.get())) {
+      bool is_signed = op->ty.as_or_throw<PrimType>().MatchesCode(DLDataTypeCode::kDLInt);
       return z3::bv2int(
-          op_func(z3::int2bv(bit_width, VisitInt(a)), z3::int2bv(bit_width, VisitInt(b))), true);
+          op_func(z3::int2bv(bit_width, VisitInt(a)), z3::int2bv(bit_width, VisitInt(b))),
+          is_signed);
     } else {
       return Create(op);
     }
@@ -981,7 +1025,8 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
       unsigned bit_width = a.ty().bits();
       z3::expr a_int = VisitInt(a);
       z3::expr a_bv = z3::int2bv(bit_width, a_int);
-      return z3::bv2int(~a_bv, true);
+      bool is_signed = op->ty.as_or_throw<PrimType>().MatchesCode(DLDataTypeCode::kDLInt);
+      return z3::bv2int(~a_bv, is_signed);
     } else {
       return Create(op);
     }
@@ -1006,7 +1051,8 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
 
       // Perform the shift in bit-vector domain, then cast back to int.
       z3::expr result_bv = op_func(a_bv, b_bv);
-      return z3::bv2int(result_bv, true);
+      bool is_signed = op->ty.as_or_throw<PrimType>().MatchesCode(DLDataTypeCode::kDLInt);
+      return z3::bv2int(result_bv, is_signed);
     } else {
       return Create(op);
     }

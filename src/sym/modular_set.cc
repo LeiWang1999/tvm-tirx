@@ -25,10 +25,13 @@
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/expr_functor.h>
+#include <tvm/ir/prim/const_fold.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/prim/pattern_match.h>
 #include <tvm/sym/analyzer.h>
 
+#include <algorithm>
+#include <bit>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -76,6 +79,47 @@ int64_t ExtendedEuclidean(int64_t a, int64_t b, int64_t* x, int64_t* y) {
   }
 
   return old_r;
+}
+
+bool AddOverflow(int64_t a, int64_t b, int64_t* out) {
+  if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+      (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+    return true;
+  }
+  *out = a + b;
+  return false;
+}
+
+bool SubOverflow(int64_t a, int64_t b, int64_t* out) {
+  if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+      (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+    return true;
+  }
+  *out = a - b;
+  return false;
+}
+
+bool MulOverflow(int64_t a, int64_t b, int64_t* out) {
+  if (a == 0 || b == 0) {
+    *out = 0;
+    return false;
+  }
+  bool negative = (a < 0) != (b < 0);
+  uint64_t ua = a < 0 ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
+  uint64_t ub = b < 0 ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
+  uint64_t max_pos = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  uint64_t limit = negative ? (max_pos + 1) : max_pos;
+  if (ua > limit / ub) {
+    return true;
+  }
+  uint64_t prod = ua * ub;
+  *out = negative ? static_cast<int64_t>(0ULL - prod) : static_cast<int64_t>(prod);
+  return false;
+}
+
+int64_t ModPos(int64_t x, int64_t m) {
+  int64_t r = x % m;
+  return r < 0 ? r + m : r;
 }
 }  // namespace
 
@@ -191,7 +235,173 @@ class ModularSetAnalyzer::Impl final
     return Dispatch(op->body);
   }
 
-  Entry Dispatch_(const prim::CastObj* op) final { return Dispatch(op->value); }
+  Entry Dispatch_(const prim::CastObj* op) final {
+    Entry a = Dispatch(op->value);
+    if (a.coeff == 1 && a.base == 0) return a;
+    PrimType src_ty = op->value.ty();
+    PrimType dst_ty = op->ty.as_or_throw<PrimType>();
+    if (!src_ty.IsScalar() || !dst_ty.IsScalar()) return Everything();
+    if (src_ty == dst_ty) return a;
+
+    auto is_int_or_bool = [](const PrimType& ty) {
+      return ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) ||
+             ty.MatchesCode(DLDataTypeCode::kDLBool);
+    };
+    if (!is_int_or_bool(dst_ty) && !dst_ty.MatchesCode(DLDataTypeCode::kDLFloat)) {
+      return Everything();
+    }
+    if (!is_int_or_bool(src_ty) && !src_ty.MatchesCode(DLDataTypeCode::kDLFloat)) {
+      return Everything();
+    }
+
+    if (src_ty.MatchesCode(DLDataTypeCode::kDLFloat) ||
+        dst_ty.MatchesCode(DLDataTypeCode::kDLFloat)) {
+      if (!parent_) return Everything();
+      ConstIntBound bound = parent_->const_int_bound(op->value);
+      if (bound->min_value > bound->max_value || bound->min_value == ConstIntBound::kNegInf ||
+          bound->max_value == ConstIntBound::kPosInf) {
+        return Everything();
+      }
+      auto exact_float_range = [](const PrimType& float_ty, int64_t lo, int64_t hi) {
+        int64_t exact_limit = 0;
+        if (float_ty.bits() >= 64) {
+          exact_limit = int64_t{1} << 53;
+        } else if (float_ty.bits() >= 32) {
+          exact_limit = int64_t{1} << 24;
+        } else if (float_ty.bits() >= 16) {
+          exact_limit = int64_t{1} << 11;
+        } else {
+          return false;
+        }
+        return lo >= -exact_limit && hi <= exact_limit;
+      };
+      if (src_ty.MatchesCode(DLDataTypeCode::kDLFloat) &&
+          !exact_float_range(src_ty, bound->min_value, bound->max_value)) {
+        return Everything();
+      }
+      if (dst_ty.MatchesCode(DLDataTypeCode::kDLFloat) &&
+          !exact_float_range(dst_ty, bound->min_value, bound->max_value)) {
+        return Everything();
+      }
+      if (is_int_or_bool(dst_ty) &&
+          (!prim::detail::IsRepresentable(ffi::BigInt(bound->min_value), dst_ty) ||
+           !prim::detail::IsRepresentable(ffi::BigInt(bound->max_value), dst_ty))) {
+        return Everything();
+      }
+      return a;
+    }
+
+    if (dst_ty.MatchesCode(DLDataTypeCode::kDLBool)) {
+      if (a.is_const()) {
+        return Entry(0, a.base != 0 ? 1 : 0);
+      }
+      if (parent_) {
+        ConstIntBound bound = parent_->const_int_bound(op->value);
+        if (bound->min_value <= bound->max_value && bound->min_value >= 0 &&
+            bound->max_value <= 1) {
+          return a;
+        }
+      }
+      return Everything();
+    }
+
+    bool safe_int_widen =
+        src_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+        dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+        ((src_ty.code() == dst_ty.code() && dst_ty.bits() >= src_ty.bits()) ||
+         (src_ty.MatchesCode(DLDataTypeCode::kDLUInt) &&
+          dst_ty.MatchesCode(DLDataTypeCode::kDLInt) && dst_ty.bits() > src_ty.bits()));
+    bool safe_bool_to_int = src_ty.MatchesCode(DLDataTypeCode::kDLBool) &&
+                            dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                            (dst_ty.MatchesCode(DLDataTypeCode::kDLUInt) || dst_ty.bits() >= 2);
+    if (safe_int_widen || safe_bool_to_int) {
+      return a;
+    }
+
+    if (a.is_const()) {
+      if (dst_ty.bits() < 64) {
+        uint64_t mask = (uint64_t{1} << dst_ty.bits()) - 1;
+        uint64_t uval = static_cast<uint64_t>(a.base) & mask;
+        if (dst_ty.MatchesCode(DLDataTypeCode::kDLInt)) {
+          uint64_t sign_bit = uint64_t{1} << (dst_ty.bits() - 1);
+          int64_t wrapped =
+              (uval & sign_bit) ? static_cast<int64_t>(uval | ~mask) : static_cast<int64_t>(uval);
+          return Entry(0, wrapped);
+        }
+        return Entry(0, static_cast<int64_t>(uval));
+      }
+      if (prim::detail::IsRepresentable(ffi::BigInt(a.base), dst_ty)) {
+        return a;
+      }
+      return Everything();
+    }
+
+    if (parent_) {
+      ConstIntBound bound = parent_->const_int_bound(op->value);
+      if (bound->min_value <= bound->max_value) {
+        bool min_ok = false;
+        bool max_ok = false;
+        if (bound->min_value > ConstIntBound::kNegInf) {
+          min_ok = prim::detail::IsRepresentable(ffi::BigInt(bound->min_value), dst_ty);
+        } else if (src_ty.MatchesCode(DLDataTypeCode::kDLInt) &&
+                   dst_ty.MatchesCode(DLDataTypeCode::kDLInt) && dst_ty.bits() >= src_ty.bits()) {
+          min_ok = true;
+        }
+        if (bound->max_value < ConstIntBound::kPosInf) {
+          max_ok = prim::detail::IsRepresentable(ffi::BigInt(bound->max_value), dst_ty);
+        } else if (src_ty.MatchesCode(DLDataTypeCode::kDLInt) &&
+                   dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                   dst_ty.bits() >= 64) {
+          max_ok = true;
+        }
+        if (min_ok && max_ok) {
+          return a;
+        }
+      }
+    }
+
+    if (a.coeff > 0) {
+      uint64_t coeff_u = static_cast<uint64_t>(a.coeff);
+      uint64_t pow2_coeff = coeff_u & (0ULL - coeff_u);
+      if (dst_ty.bits() < 63) {
+        uint64_t mod = uint64_t{1} << dst_ty.bits();
+        if (pow2_coeff >= mod) {
+          uint64_t mask = mod - 1;
+          uint64_t uval = static_cast<uint64_t>(a.base) & mask;
+          if (dst_ty.MatchesCode(DLDataTypeCode::kDLInt)) {
+            uint64_t sign_bit = uint64_t{1} << (dst_ty.bits() - 1);
+            int64_t wrapped =
+                (uval & sign_bit) ? static_cast<int64_t>(uval | ~mask) : static_cast<int64_t>(uval);
+            return Entry(0, wrapped);
+          }
+          return Entry(0, static_cast<int64_t>(uval));
+        }
+        return Entry(static_cast<int64_t>(pow2_coeff), a.base);
+      }
+      return Entry(static_cast<int64_t>(pow2_coeff), a.base);
+    }
+    return Everything();
+  }
+
+  static Entry WrapUIntEntry(PrimType dtype, int pow2_shift, uint64_t base_u) {
+    if (dtype.bits() < 64) {
+      uint64_t mask = (uint64_t{1} << dtype.bits()) - 1;
+      if (pow2_shift >= dtype.bits()) {
+        return Entry(0, static_cast<int64_t>(base_u & mask));
+      }
+      uint64_t pow2 = uint64_t{1} << pow2_shift;
+      return Entry(static_cast<int64_t>(pow2), static_cast<int64_t>(base_u & (pow2 - 1)));
+    }
+    if (pow2_shift >= 64) {
+      if (base_u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return Entry(0, static_cast<int64_t>(base_u));
+      }
+      return Everything();
+    }
+    int clamped_shift = std::min(pow2_shift, 62);
+    uint64_t pow2 = uint64_t{1} << clamped_shift;
+    return Entry(static_cast<int64_t>(pow2), static_cast<int64_t>(base_u & (pow2 - 1)));
+  }
 
   Entry Dispatch_(const IntImmObj* op) final {
     if (auto value = op->value.as<int64_t>(); value.has_value()) return Entry(0, *value);
@@ -201,29 +411,69 @@ class ModularSetAnalyzer::Impl final
   Entry Dispatch_(const prim::AddObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
     int64_t coeff = std::gcd(a.coeff, b.coeff);
-    return Entry(coeff, a.base + b.base);
+    if (dtype.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+      int pow2_shift = std::countr_zero(static_cast<uint64_t>(coeff));
+      uint64_t base_u = static_cast<uint64_t>(a.base) + static_cast<uint64_t>(b.base);
+      return WrapUIntEntry(dtype, pow2_shift, base_u);
+    }
+    if (coeff == 0) {
+      int64_t sum = 0;
+      if (AddOverflow(a.base, b.base, &sum)) return Everything();
+      return Entry(0, sum);
+    }
+    uint64_t sum =
+        static_cast<uint64_t>(ModPos(a.base, coeff)) + static_cast<uint64_t>(ModPos(b.base, coeff));
+    int64_t rem = static_cast<int64_t>(sum % static_cast<uint64_t>(coeff));
+    return Entry(coeff, rem);
   }
 
   Entry Dispatch_(const prim::SubObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
     int64_t coeff = std::gcd(a.coeff, b.coeff);
-    return Entry(coeff, a.base - b.base);
+    if (dtype.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+      int pow2_shift = std::countr_zero(static_cast<uint64_t>(coeff));
+      uint64_t base_u = static_cast<uint64_t>(a.base) - static_cast<uint64_t>(b.base);
+      return WrapUIntEntry(dtype, pow2_shift, base_u);
+    }
+    if (coeff == 0) {
+      int64_t diff = 0;
+      if (SubOverflow(a.base, b.base, &diff)) return Everything();
+      return Entry(0, diff);
+    }
+    int64_t ra = ModPos(a.base, coeff);
+    int64_t rb = ModPos(b.base, coeff);
+    int64_t rem = ra >= rb ? (ra - rb) : (ra + (coeff - rb));
+    return Entry(coeff, rem);
   }
 
   Entry Dispatch_(const prim::MulObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (dtype.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+      int cp = std::countr_zero(static_cast<uint64_t>(a.coeff));
+      int cq = std::countr_zero(static_cast<uint64_t>(b.coeff));
+      int cn = std::countr_zero(static_cast<uint64_t>(a.base));
+      int cm = std::countr_zero(static_cast<uint64_t>(b.base));
+      int pow2_shift = std::min({64, cp + cq, cp + cm, cn + cq});
+      uint64_t base_u = static_cast<uint64_t>(a.base) * static_cast<uint64_t>(b.base);
+      return WrapUIntEntry(dtype, pow2_shift, base_u);
+    }
     // Simplification rule, x, y, z are in Z
     // (p x + n) (q y + m)
     // -> pq xy + pm x + qn y + mn
     // -> pq z + pm x + qn y + mn
-    int64_t pq = a.coeff * b.coeff;
-    int64_t pm = a.coeff * b.base;
-    int64_t qn = a.base * b.coeff;
+    int64_t pq = 0, pm = 0, qn = 0, mn = 0;
+    if (MulOverflow(a.coeff, b.coeff, &pq) || MulOverflow(a.coeff, b.base, &pm) ||
+        MulOverflow(a.base, b.coeff, &qn) || MulOverflow(a.base, b.base, &mn)) {
+      return Everything();
+    }
     int64_t coeff = std::gcd(pq, std::gcd(pm, qn));
-    return Entry(coeff, a.base * b.base);
+    return Entry(coeff, mn);
   }
 
   Entry DivByConst(const PrimExpr& lhs, int64_t val, bool round_down) {
@@ -245,7 +495,7 @@ class ModularSetAnalyzer::Impl final
 
   Entry Dispatch_(const prim::DivObj* op) final {
     Entry b = Dispatch(op->b);
-    if (b.is_const()) {
+    if (b.is_const() && b.base != 0 && b.base != std::numeric_limits<int64_t>::min()) {
       return DivByConst(op->a, b.base, false);
     }
     return Everything();
@@ -253,7 +503,7 @@ class ModularSetAnalyzer::Impl final
 
   Entry Dispatch_(const prim::FloorDivObj* op) final {
     Entry b = Dispatch(op->b);
-    if (b.is_const()) {
+    if (b.is_const() && b.base != 0 && b.base != std::numeric_limits<int64_t>::min()) {
       return DivByConst(op->a, b.base, true);
     }
     return Everything();
@@ -277,6 +527,20 @@ class ModularSetAnalyzer::Impl final
     return Union(a, b);
   }
 
+  Entry Dispatch_(const CallObj* op) final {
+    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3) {
+      PrimExpr cond = op->args[0].as_or_throw<PrimExpr>();
+      PrimExpr true_val = op->args[1].as_or_throw<PrimExpr>();
+      PrimExpr false_val = op->args[2].as_or_throw<PrimExpr>();
+      if (prim::IsOne(cond)) return Dispatch(true_val);
+      if (prim::IsZero(cond)) return Dispatch(false_val);
+      Entry a = Dispatch(true_val);
+      Entry b = Dispatch(false_val);
+      return Union(a, b);
+    }
+    return DispatchDefault_(op);
+  }
+
   Entry ModByConst(const PrimExpr& lhs, int64_t val, bool round_down) {
     Entry a = Dispatch(lhs);
     TVM_FFI_ICHECK_NE(val, 0);
@@ -290,7 +554,7 @@ class ModularSetAnalyzer::Impl final
 
   Entry Dispatch_(const prim::FloorModObj* op) final {
     Entry b = Dispatch(op->b);
-    if (b.is_const()) {
+    if (b.is_const() && b.base != 0 && b.base != std::numeric_limits<int64_t>::min()) {
       return ModByConst(op->a, b.base, true);
     }
     return Everything();
@@ -298,7 +562,7 @@ class ModularSetAnalyzer::Impl final
 
   Entry Dispatch_(const prim::ModObj* op) final {
     Entry b = Dispatch(op->b);
-    if (b.is_const()) {
+    if (b.is_const() && b.base != 0 && b.base != std::numeric_limits<int64_t>::min()) {
       return ModByConst(op->a, b.base, false);
     }
     return Everything();
@@ -333,7 +597,22 @@ class ModularSetAnalyzer::Impl final
   Entry Dispatch_(const prim::LShiftObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
-    if (b.is_const()) {
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (b.is_const() && b.base >= 0 && b.base < 63) {
+      if (dtype.MatchesCode(DLDataTypeCode::kDLUInt) && !AllowUIntAsIndex::Enabled()) {
+        if (b.base >= dtype.bits()) {
+          return Everything();
+        }
+        int pow2_shift = std::min(
+            64, std::countr_zero(static_cast<uint64_t>(a.coeff)) + static_cast<int>(b.base));
+        uint64_t base_u = static_cast<uint64_t>(a.base) << static_cast<unsigned>(b.base);
+        return WrapUIntEntry(dtype, pow2_shift, base_u);
+      }
+      if (a.coeff > (std::numeric_limits<int64_t>::max() >> b.base) ||
+          a.base > (std::numeric_limits<int64_t>::max() >> b.base) ||
+          a.base < (std::numeric_limits<int64_t>::min() >> b.base)) {
+        return Everything();
+      }
       return Entry(a.coeff << b.base, a.base << b.base);
     }
     return Everything();
@@ -341,8 +620,9 @@ class ModularSetAnalyzer::Impl final
 
   Entry Dispatch_(const prim::RShiftObj* op) final {
     Entry b = Dispatch(op->b);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
     // a c x  / c -> a x
-    if (b.is_const()) {
+    if (b.is_const() && b.base >= 0 && b.base < dtype.bits() && b.base < 63) {
       return DivByConst(op->a, static_cast<int64_t>(1) << b.base, true);
     }
     return Everything();

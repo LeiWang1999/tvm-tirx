@@ -188,11 +188,15 @@ class SplitExprObj : public CanonicalExprObj {
     ffi::BigInt limit = ffi::BigInt(1) << (dtype.bits() - is_signed);
     ffi::BigInt minimum = is_signed ? -limit : ffi::BigInt(0);
     if (lower_factor < minimum || lower_factor >= limit ||
-        (upper_factor.has_value() && (*upper_factor < minimum || *upper_factor >= limit))) {
+        (upper_factor.has_value() && (*upper_factor < minimum || *upper_factor >= limit)) ||
+        scale < minimum || scale >= limit) {
       return false;
     }
     if (dtype.bits() >= self_dtype.bits()) {
       return true;  // upcast is safe
+    }
+    if (!prim::detail::IsRepresentable(this->scale, self_dtype)) {
+      return false;
     }
     PrimExpr res = this->index;
     if (this->scale == 0) {
@@ -370,6 +374,22 @@ class SumExprObj : public CanonicalExprObj {
         dtype.bits() == 64 ? std::numeric_limits<int64_t>::lowest() : -(1LL << (dtype.bits() - 1));
     bool is_min_value = base == min_value;
     bool is_negated_min_value = dtype.MatchesCode(kDLInt) && base > 0 && -base == min_value;
+    if (args.empty() && !prim::detail::IsRepresentable(base, dtype)) {
+      return false;
+    }
+    if (((base > 0 && !is_negated_min_value) || is_min_value) &&
+        !prim::detail::IsRepresentable(base, dtype)) {
+      return false;
+    }
+    if (((base < 0 && !is_min_value) || is_negated_min_value) &&
+        !prim::detail::IsRepresentable(-base, dtype)) {
+      return false;
+    }
+    for (const auto& arg : args) {
+      if (arg->scale < 0 && !prim::detail::IsRepresentable(-arg->scale, dtype)) {
+        return false;
+      }
+    }
     // prim::cast(arg_1 + arg_2 + ... arg_n, dtype) ==
     // prim::cast(arg_1, dtype) + ... + prim::cast(arg_n, dtype)
     // iff it is an upcast (dtype.bits >= self.dtype.bits) or all of
@@ -547,7 +567,8 @@ class SumExprObj : public CanonicalExprObj {
     // Positive scales first
     PrimExpr res = IntImm(dtype, 0);
     for (size_t i = 0; i < args.size(); ++i) {
-      if (args[i]->scale > 0) {
+      if (args[i]->scale > 0 ||
+          (args[i]->scale < 0 && !prim::detail::IsRepresentable(-args[i]->scale, dtype))) {
         res = res + args[i]->Normalize();
       }
     }
@@ -556,7 +577,7 @@ class SumExprObj : public CanonicalExprObj {
     }
     // negative scales follows using sub.
     for (size_t i = 0; i < args.size(); ++i) {
-      if (args[i]->scale < 0) {
+      if (args[i]->scale < 0 && prim::detail::IsRepresentable(-args[i]->scale, dtype)) {
         res = res - args[i]->NormalizeWithScale(-1);
       }
     }

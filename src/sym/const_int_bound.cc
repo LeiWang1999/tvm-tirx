@@ -32,6 +32,7 @@
 #include <tvm/sym/analyzer.h>
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <optional>
 
@@ -132,9 +133,7 @@ class ConstIntBoundAnalyzer::Impl final
   void IngestBinding(const Var& var, const Range& range, bool allow_override) {
     Entry a = Dispatch(range->begin);
     Entry b = Dispatch(range->extent);
-    Entry ret;
-    ret.min_value = a.min_value;
-    ret.max_value = InfAwareAdd(a.max_value, InfAwareAdd(b.max_value, -1));
+    Entry ret = MakeBound(a.min_value, InfAwareAdd(a.max_value, InfAwareAdd(b.max_value, -1)));
     SetBinding(var, ret, allow_override);
   }
 
@@ -221,13 +220,55 @@ class ConstIntBoundAnalyzer::Impl final
     // int(ceil(log2(cast(n,"float64")))) is used as the
     // implementation of topi.math.ceil_log2, and appears in iteration
     // bounds.
-    if (auto opt = FindCeilLog2Arg(op)) {
-      a = CeilLog2Bounds(opt.value());
+    auto ceil_log2_arg = FindCeilLog2Arg(op);
+    if (ceil_log2_arg.has_value()) {
+      a = CeilLog2Bounds(ceil_log2_arg.value());
     } else {
       a = Dispatch(op->value);
     }
 
-    Entry b = Everything(op->ty.as_or_throw<PrimType>());
+    PrimType dst_ty = op->ty.as_or_throw<PrimType>();
+    Entry b = Everything(dst_ty);
+    if (a.min_value > a.max_value) {
+      return Intersect(a, b);
+    }
+    if (ceil_log2_arg.has_value()) {
+      Entry res = Intersect(a, b);
+      if (res.min_value > res.max_value) {
+        return b;
+      }
+      return res;
+    }
+
+    PrimType src_ty = op->value.ty();
+    auto is_exact_float_int_range = [&](PrimType float_ty, const Entry& bound) -> bool {
+      if (bound.min_value == kNegInf || bound.max_value == kPosInf) return false;
+      int64_t exact_limit = 0;
+      if (float_ty.bits() >= 64) {
+        exact_limit = int64_t{1} << 53;
+      } else if (float_ty.bits() >= 32) {
+        exact_limit = int64_t{1} << 24;
+      } else if (float_ty.bits() >= 16) {
+        exact_limit = int64_t{1} << 11;
+      } else {
+        return false;
+      }
+      return bound.min_value >= -exact_limit && bound.max_value <= exact_limit;
+    };
+    bool exact_conversion =
+        src_ty == dst_ty ||
+        (a.min_value >= b.min_value && a.max_value <= b.max_value &&
+         !(dst_ty.MatchesCode(DLDataTypeCode::kDLInt) && dst_ty.bits() >= 64 &&
+           !src_ty.MatchesCode(DLDataTypeCode::kDLInt) && a.max_value == kPosInf) &&
+         !(dst_ty.MatchesCode(DLDataTypeCode::kDLUInt) && dst_ty.bits() >= 64 &&
+           !src_ty.MatchesCode(DLDataTypeCode::kDLUInt, DLDataTypeCode::kDLInt,
+                               DLDataTypeCode::kDLBool) &&
+           (a.min_value == kNegInf || a.max_value == kPosInf)) &&
+         !(src_ty.MatchesCode(DLDataTypeCode::kDLFloat) && !is_exact_float_int_range(src_ty, a)) &&
+         !(dst_ty.MatchesCode(DLDataTypeCode::kDLFloat) && !is_exact_float_int_range(dst_ty, a)));
+    if (!exact_conversion) {
+      return b;
+    }
     return Intersect(a, b);
   }
 
@@ -268,9 +309,27 @@ class ConstIntBoundAnalyzer::Impl final
   Entry Dispatch_(const prim::AddObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
-    Entry ret;
-    ret.min_value = InfAwareAdd(a.min_value, b.min_value);
-    ret.max_value = InfAwareAdd(a.max_value, b.max_value);
+    Entry ret =
+        MakeBound(InfAwareAdd(a.min_value, b.min_value), InfAwareAdd(a.max_value, b.max_value));
+
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (dtype.code() == DLDataTypeCode::kDLUInt && !AllowUIntAsIndex::Enabled() &&
+        a.min_value <= a.max_value && b.min_value <= b.max_value) {
+      if (a.min_value < 0 || b.min_value < 0) {
+        return Everything(dtype);
+      }
+      if (dtype.bits() >= 64) {
+        if ((a.max_value == kPosInf && b.max_value > 0) ||
+            (b.max_value == kPosInf && a.max_value > 0)) {
+          return Everything(dtype);
+        }
+      } else {
+        Entry full = Everything(dtype);
+        if (ret.max_value > full.max_value) {
+          return full;
+        }
+      }
+    }
 
     return ret;
   }
@@ -278,9 +337,8 @@ class ConstIntBoundAnalyzer::Impl final
   Entry Dispatch_(const prim::SubObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
-    Entry ret;
-    ret.min_value = InfAwareAdd(a.min_value, -b.max_value);
-    ret.max_value = InfAwareAdd(a.max_value, -b.min_value);
+    Entry ret =
+        MakeBound(InfAwareAdd(a.min_value, -b.max_value), InfAwareAdd(a.max_value, -b.min_value));
 
     PrimType dtype = op->ty.as_or_throw<PrimType>();
     if (dtype.code() == DLDataTypeCode::kDLUInt && !AllowUIntAsIndex::Enabled() &&
@@ -294,7 +352,36 @@ class ConstIntBoundAnalyzer::Impl final
   Entry Dispatch_(const prim::MulObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
-    return BinaryOpBoundary(a, b, InfAwareMul);
+    Entry ret = BinaryOpBoundary(a, b, InfAwareMul);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (dtype.code() == DLDataTypeCode::kDLUInt && !AllowUIntAsIndex::Enabled() &&
+        a.min_value <= a.max_value && b.min_value <= b.max_value) {
+      if (a.min_value < 0 || b.min_value < 0) {
+        return Everything(dtype);
+      }
+      if (a.max_value == 0 || b.max_value == 0) {
+        return MakeBound(0, 0);
+      }
+      if (dtype.bits() >= 64) {
+        if ((a.max_value == kPosInf && b.max_value > 1) ||
+            (b.max_value == kPosInf && a.max_value > 1)) {
+          return Everything(dtype);
+        }
+        if (a.max_value < kPosInf && b.max_value < kPosInf) {
+          uint64_t a_u = static_cast<uint64_t>(a.max_value);
+          uint64_t b_u = static_cast<uint64_t>(b.max_value);
+          if (a_u > std::numeric_limits<uint64_t>::max() / b_u) {
+            return Everything(dtype);
+          }
+        }
+      } else {
+        Entry full = Everything(dtype);
+        if (ret.max_value > full.max_value) {
+          return full;
+        }
+      }
+    }
+    return ret;
   }
 
   Entry Dispatch_(const prim::DivObj* op) final {
@@ -517,6 +604,95 @@ class ConstIntBoundAnalyzer::Impl final
     return Union(a, b);
   }
 
+  Entry Dispatch_(const CallObj* op) final {
+    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3) {
+      auto opt_ty = op->ty.as<PrimType>();
+      if (!opt_ty.has_value() || !(opt_ty->MatchesCode(DLDataTypeCode::kDLInt) ||
+                                   opt_ty->MatchesCode(DLDataTypeCode::kDLUInt) ||
+                                   opt_ty->MatchesCode(DLDataTypeCode::kDLBool))) {
+        return opt_ty.has_value() ? Everything(*opt_ty) : MakeBound(kNegInf, kPosInf);
+      }
+      PrimExpr cond = op->args[0].as_or_throw<PrimExpr>();
+      PrimExpr true_val = op->args[1].as_or_throw<PrimExpr>();
+      PrimExpr false_val = op->args[2].as_or_throw<PrimExpr>();
+      if (prim::IsOne(cond)) return Dispatch(true_val);
+      if (prim::IsZero(cond)) return Dispatch(false_val);
+      bool can_constrain = cond.ty().IsScalar() && cond.ty().MatchesCode(DLDataTypeCode::kDLBool) &&
+                           SideEffect(cond) <= CallEffectKind::kPure;
+      if (can_constrain) {
+        struct ClearMemo {
+          BoundMapType*& ref;
+          BoundMapType* saved;
+          ~ClearMemo() { ref = saved; }
+        } clear_memo{bound_, bound_};
+        bound_ = nullptr;
+        auto eval_branch = [&](const PrimExpr& branch_expr,
+                               const PrimExpr& pred) -> std::optional<Entry> {
+          if (prim::IsZero(pred)) {
+            return std::nullopt;
+          }
+          std::vector<PrimExpr> safe_conjs;
+          for (const PrimExpr& conj : ExtractConstraints(pred, false)) {
+            if (prim::IsZero(conj)) {
+              return std::nullopt;
+            }
+            if (!detail::HasPotentiallyNonMonotoneOp(conj, parent_)) {
+              safe_conjs.push_back(conj);
+            }
+          }
+          if (safe_conjs.empty()) {
+            Entry res = Dispatch(branch_expr);
+            if (res.min_value > res.max_value) {
+              return std::nullopt;
+            }
+            return res;
+          }
+          detail::TempConstraintScope frame(parent_);
+          size_t before = detail::TempConstraintScope::Query(parent_).size();
+          for (const PrimExpr& conj : safe_conjs) {
+            frame.AddPredicate(conj);
+          }
+          const auto& query_facts = detail::TempConstraintScope::Query(parent_);
+          for (size_t i = before; i < query_facts.size(); ++i) {
+            if (const auto* p = query_facts[i].as<PredicateConstraintObj>()) {
+              if (detail::HasPotentiallyNonMonotoneOp(p->condition, parent_)) continue;
+              if (prim::IsZero(p->condition)) {
+                return std::nullopt;
+              }
+              for (const BoundInfo& info : DetectBoundInfo(p->condition)) {
+                if (const auto* var = info.expr.as<VarObj>()) {
+                  Entry vbound = Dispatch(ffi::GetRef<Var>(var));
+                  if (vbound.min_value > vbound.max_value) {
+                    return std::nullopt;
+                  }
+                }
+              }
+            }
+          }
+          Entry res = Dispatch(branch_expr);
+          if (res.min_value > res.max_value) {
+            return std::nullopt;
+          }
+          return res;
+        };
+        std::optional<Entry> a = eval_branch(true_val, cond);
+        std::optional<Entry> b = eval_branch(false_val, prim::Not(cond));
+        if (!a.has_value() && !b.has_value()) {
+          return Everything(*opt_ty);
+        }
+        if (!a.has_value()) return *b;
+        if (!b.has_value()) return *a;
+        return Union(*a, *b);
+      }
+      Entry a = Dispatch(true_val);
+      Entry b = Dispatch(false_val);
+      if (a.min_value > a.max_value) return b;
+      if (b.min_value > b.max_value) return a;
+      return Union(a, b);
+    }
+    return DispatchDefault_(op);
+  }
+
   Entry Dispatch_(const VarObj* op) final {
     Var v = ffi::GetRef<Var>(op);
     const auto& facts = detail::TempConstraintScope::Query(parent_);
@@ -543,12 +719,47 @@ class ConstIntBoundAnalyzer::Impl final
       return Everything(op->ty.as_or_throw<PrimType>());
     }
 
-    return BinaryOpBoundary(a, b, InfAwareLeftShift);
+    Entry ret = BinaryOpBoundary(a, b, InfAwareLeftShift);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (dtype.code() == DLDataTypeCode::kDLUInt && !AllowUIntAsIndex::Enabled() &&
+        a.min_value <= a.max_value && b.min_value <= b.max_value) {
+      if (b.max_value >= dtype.bits()) {
+        return Everything(dtype);
+      }
+      if (dtype.bits() >= 64) {
+        if (a.max_value == kPosInf && b.max_value > 0) {
+          return Everything(dtype);
+        }
+        if (a.max_value < kPosInf &&
+            (b.max_value >= 64
+                 ? a.max_value > 0
+                 : static_cast<uint64_t>(a.max_value) > (std::numeric_limits<uint64_t>::max() >>
+                                                         static_cast<unsigned>(b.max_value)))) {
+          return Everything(dtype);
+        }
+      } else {
+        Entry full = Everything(dtype);
+        if (ret.max_value > full.max_value) {
+          return full;
+        }
+      }
+    }
+    return ret;
   }
 
   Entry Dispatch_(const prim::RShiftObj* op) final {
     Entry a = Dispatch(op->a);
     Entry b = Dispatch(op->b);
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    if (a.min_value > a.max_value || b.min_value > b.max_value) {
+      return Everything(dtype);
+    }
+    if (b.min_value < 0 || b.max_value >= dtype.bits() || b.max_value >= 64) {
+      return Everything(dtype);
+    }
+    if (dtype.code() == DLDataTypeCode::kDLUInt && a.min_value < 0) {
+      return Everything(dtype);
+    }
     return BinaryOpBoundary(a, b, InfAwareRightShift);
   }
 
@@ -647,15 +858,13 @@ class ConstIntBoundAnalyzer::Impl final
    */
   template <typename F>
   static Entry BinaryOpBoundary(Entry a, Entry b, const F& op) {
-    Entry ret;
     // The boundary point must be shihft of the original boundary.
     int64_t v1 = op(a.min_value, b.min_value);
     int64_t v2 = op(a.max_value, b.max_value);
     int64_t v3 = op(a.min_value, b.max_value);
     int64_t v4 = op(a.max_value, b.min_value);
-    ret.min_value = std::min(std::min(std::min(v1, v2), v3), v4);
-    ret.max_value = std::max(std::max(std::max(v1, v2), v3), v4);
-    return ret;
+    return MakeBound(std::min(std::min(std::min(v1, v2), v3), v4),
+                     std::max(std::max(std::max(v1, v2), v3), v4));
   }
   /*!
    * \brief Get value boundaries of division (e.g. Div or FloorDiv).
