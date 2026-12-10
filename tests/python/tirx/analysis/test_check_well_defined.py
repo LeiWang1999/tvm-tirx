@@ -403,5 +403,93 @@ def test_verify_repeated_let_definitions():
     )
 
 
+def test_region_stmt_attrs_with_body_defs_and_reflected_index_map():
+    x = tvm_tirx.tirx.Var("x", "int32")
+    tensor_var = tvm_tirx.tirx.Var(
+        "mbar", tvm_tirx.tirx.TensorType((4,), "uint64", scope="shared")
+    )
+    alloc_call = tvm_tirx.ir.Call(
+        "tirx.alloc_tensor",
+        [],
+        ty_args=[tvm_tirx.tirx.TensorType((4,), "uint64", scope="shared")],
+    )
+    idx_map = tvm_tirx.tirx.IndexMap.from_func(lambda i, j: (i // 4, j, i % 4))
+    body = tvm_tirx.ir.SeqStmt(
+        [
+            tvm_tirx.ir.Bind(x, tvm_tirx.ir.IntImm("int32", 1)),
+            tvm_tirx.ir.Bind(tensor_var, alloc_call),
+            tvm_tirx.ir.Evaluate(x),
+        ]
+    )
+    reg = tvm_tirx.ir.RegionStmt(
+        tvm_tirx.ir.Op.get("tirx.device_scope"),
+        [],
+        [],
+        {"scalar_ref": x, "tensor_map": {tensor_var: 1}, "im": idx_map, "im2": idx_map},
+        body,
+    )
+    func = tvm_tirx.tirx.Function([], reg).with_attr("global_symbol", "main")
+    assert tvm_tirx.tirx.analysis.check_well_formed(func)
+    assert tvm_tirx.tirx.analysis.check_well_formed(tvm_tirx.IRModule({"main": func}))
+
+    # Negative 1: RegionStmt.attrs referencing an out-of-scope inner-For Bind var.
+    inner_var = tvm_tirx.tirx.Var("inner_var", "int32")
+    inner_for = tvm_tirx.ir.For(
+        tvm_tirx.tirx.Var("k", "int32"),
+        0,
+        2,
+        1,
+        tvm_tirx.ir.ForKind.DEFAULT,
+        tvm_tirx.ir.SeqStmt([tvm_tirx.ir.Bind(inner_var, 7), tvm_tirx.ir.Evaluate(inner_var)]),
+    )
+    bad_reg_out_of_scope = tvm_tirx.ir.RegionStmt(
+        tvm_tirx.ir.Op.get("tirx.device_scope"),
+        [],
+        [],
+        {"leaked_ref": inner_var},
+        inner_for,
+    )
+    bad_func_1 = tvm_tirx.tirx.Function([], bad_reg_out_of_scope)
+    assert not tvm_tirx.tirx.analysis.check_well_formed(bad_func_1, assert_mode=False)
+    with pytest.raises((ValueError, RuntimeError), match="Invalid use of undefined variable inner_var"):
+        tvm_tirx.tirx.analysis.check_well_formed(bad_func_1)
+
+    # Negative 2: Undefined var inside IndexMap final_indices.
+    undef_var = tvm_tirx.tirx.Var("undef_var", "int32")
+    bad_idx_map = tvm_tirx.tirx.IndexMap(
+        [tvm_tirx.tirx.Var("i", "int32")],
+        [undef_var],
+        None,
+    )
+    bad_reg_im = tvm_tirx.ir.RegionStmt(
+        tvm_tirx.ir.Op.get("tirx.device_scope"),
+        [],
+        [],
+        {"bad_im": bad_idx_map},
+        tvm_tirx.ir.Evaluate(0),
+    )
+    bad_func_2 = tvm_tirx.tirx.Function([], bad_reg_im)
+    assert not tvm_tirx.tirx.analysis.check_well_formed(bad_func_2, assert_mode=False)
+    with pytest.raises((ValueError, RuntimeError), match="Invalid use of undefined variable undef_var"):
+        tvm_tirx.tirx.analysis.check_well_formed(bad_func_2)
+
+    # Negative 3: Reflected def from IndexMap initial_indices does not leak outside the object.
+    leaked_idx_var = idx_map.initial_indices[0]
+    bad_reg_leak = tvm_tirx.ir.RegionStmt(
+        tvm_tirx.ir.Op.get("tirx.device_scope"),
+        [],
+        [],
+        {"im": idx_map, "leaked": leaked_idx_var},
+        tvm_tirx.ir.Evaluate(0),
+    )
+    bad_func_3 = tvm_tirx.tirx.Function([], bad_reg_leak)
+    assert not tvm_tirx.tirx.analysis.check_well_formed(bad_func_3, assert_mode=False)
+    with pytest.raises(
+        (ValueError, RuntimeError),
+        match=f"Invalid use of undefined variable {leaked_idx_var.name}",
+    ):
+        tvm_tirx.tirx.analysis.check_well_formed(bad_func_3)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

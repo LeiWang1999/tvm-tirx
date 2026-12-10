@@ -108,7 +108,7 @@ class WellFormednessVerifier : public StmtExprVisitor {
 
   Result Visit(ffi::AnyView value) override {
     auto object = value.as<ffi::ObjectRef>();
-    if (!object) return StmtExprVisitor::Visit(value);
+    if (!object || !object->defined()) return StmtExprVisitor::Visit(value);
     visit_stack_.push_back(object.value());
     struct Pop {
       std::vector<ffi::ObjectRef>* stack;
@@ -143,6 +143,29 @@ class WellFormednessVerifier : public StmtExprVisitor {
       TVM_FFI_VISIT_THROW(TypeError, object.value())
           << "Unsupported non-primitive TIR expression " << object.value()->GetTypeKey();
     }
+    struct ReflectedScopeGuard {
+      WellFormednessVerifier* self;
+      size_t base_size;
+      bool active;
+      ReflectedScopeGuard(WellFormednessVerifier* s, bool act)
+          : self(s), base_size(s->reflected_def_stack_.size()), active(act) {
+        if (active) ++self->reflected_scope_depth_;
+      }
+      ~ReflectedScopeGuard() {
+        if (!active) return;
+        while (self->reflected_def_stack_.size() > base_size) {
+          Var var = std::move(self->reflected_def_stack_.back());
+          self->reflected_def_stack_.pop_back();
+          auto it = self->reflected_def_counts_.find(var);
+          if (it != self->reflected_def_counts_.end() && --it->second == 0) {
+            self->reflected_def_counts_.erase(it);
+          }
+        }
+        --self->reflected_scope_depth_;
+      }
+    };
+    const bool enter_reflected_scope = !table_->CanDispatch(value) && !IsContainer(object.value());
+    ReflectedScopeGuard reflected_guard(this, enter_reflected_scope);
     return StmtExprVisitor::Visit(value);
   }
 
@@ -349,8 +372,21 @@ class WellFormednessVerifier : public StmtExprVisitor {
 
   Result Visit_(const VarObj* op) override {
     auto var = ffi::GetRef<Var>(op);
+    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
+      if (!op->ty.as<PrimTypeObj>()) {
+        this->WithDefRegionKind(kTVMFFIDefRegionKindNone, [&]() { return this->Visit(op->ty); });
+      }
+      if (reflected_scope_depth_ > 0) {
+        reflected_def_stack_.push_back(var);
+        ++reflected_def_counts_[var];
+      }
+      return std::nullopt;
+    }
     if (check_ == Check::kVariables) {
-      auto verify = Verify(current_.count(var));
+      auto it_reflected = reflected_def_counts_.find(var);
+      const bool in_reflected_scope =
+          it_reflected != reflected_def_counts_.end() && it_reflected->second > 0;
+      auto verify = Verify(current_.count(var) || in_reflected_scope);
       verify << "ValueError: Invalid use of undefined variable " << var->name
              << " at <current location>.";
       if (auto it = previous_.find(var); it != previous_.end()) {
@@ -383,13 +419,13 @@ class WellFormednessVerifier : public StmtExprVisitor {
 
   Result Visit_(const RegionStmtObj* op) override {
     this->Visit(op->args);
-    this->Visit(op->attrs);
     for (const auto& param : op->body_params) this->Visit(param->ty);
     WithScope([&]() -> Result {
       for (size_t i = 0; i < op->body_params.size(); ++i) {
         Define(op->body_params[i], AccessPath::Root()->Attr("body_params")->ArrayItem(i), false);
       }
-      return this->Visit(op->body);
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->body));
+      return this->Visit(op->attrs);
     });
     for (size_t i = 0; i < op->result_vars.size(); ++i) {
       Define(op->result_vars[i], AccessPath::Root()->Attr("result_vars")->ArrayItem(i));
@@ -522,6 +558,9 @@ class WellFormednessVerifier : public StmtExprVisitor {
   std::unordered_set<const StmtObj*> seen_stmts_;
   ffi::ObjectRef root_;
   std::vector<ffi::ObjectRef> visit_stack_;
+  int reflected_scope_depth_{0};
+  std::vector<Var> reflected_def_stack_;
+  std::unordered_map<Var, size_t> reflected_def_counts_;
   ScopeStack<std::vector<std::pair<Var, DefinitionSite>>> scopes_;
   std::unordered_map<Var, DefinitionSite> current_;
   std::unordered_map<Var, DefinitionSite> previous_;
