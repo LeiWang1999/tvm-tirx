@@ -558,5 +558,24 @@ def test_bitwise_or_and_xor_bounds():
     assert xor_bound.max_value == 15
 
 
+def test_contradictory_divisor_bounds_do_not_crash():
+    analyzer = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    a = tvm_tirx.tirx.Var("a", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
+    ctx.append(tvm_tirx.sym.PredicateConstraint(n >= 0))
+    ctx.append(tvm_tirx.sym.PredicateConstraint(n <= -1))
+    analyzer.sync_constraint_context(ctx)
+    for expr in [
+        tvm_tirx.tirx.floordiv(a, n),
+        tvm_tirx.tirx.floormod(a, n),
+        tvm_tirx.tirx.truncdiv(a, n),
+        tvm_tirx.tirx.truncmod(a, n),
+    ]:
+        bound = analyzer.const_int_bound(expr)
+        assert bound.min_value == -(1 << 31)
+        assert bound.max_value == (1 << 31) - 1
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

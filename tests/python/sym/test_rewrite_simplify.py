@@ -1888,3 +1888,26 @@ def test_eliminate_bounded_offset_and_floormod_factoring():
         analyzer.rewrite_simplify(tvm_tirx.tirx.truncdiv(tvm_tirx.tirx.truncmod(z, 4), 8)),
         tvm_tirx.ir.IntImm("int32", 0),
     )
+
+
+def test_contradictory_bounds_do_not_mis_simplify():
+    analyzer = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    n = tvm_tirx.tirx.Var("n", "int32")
+    ctx.append(tvm_tirx.sym.PredicateConstraint(n >= 33))
+    ctx.append(tvm_tirx.sym.PredicateConstraint(n <= 32))
+    analyzer.sync_constraint_context(ctx)
+
+    simplified_le = analyzer.simplify(n <= 32)
+    assert not (isinstance(simplified_le, tvm_tirx.ir.IntImm) and simplified_le.value == 0)
+    assert analyzer.can_prove(n <= 32)
+    assert analyzer.can_prove(n <= 31)
+    assert not tvm_ffi.structural_equal(analyzer.simplify(tvm_tirx.tirx.min(n, 32)), n)
+    assert not tvm_ffi.structural_equal(analyzer.simplify(tvm_tirx.tirx.max(n, 32)), T.int32(32))
+
+    ctx_k = tvm_tirx.sym.ConstraintContext()
+    k = tvm_tirx.tirx.Var("k", "int32")
+    ctx_k.append(tvm_tirx.sym.PredicateConstraint(k >= 3))
+    ctx_k.append(tvm_tirx.sym.PredicateConstraint(k <= 2))
+    analyzer.sync_constraint_context(ctx_k)
+    assert analyzer.can_prove(k * 64 <= 128)

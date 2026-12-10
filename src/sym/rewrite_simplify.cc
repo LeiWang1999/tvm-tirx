@@ -163,8 +163,8 @@ CompareResult RewriteSimplifier::Impl::TryCompare(const PrimExpr& x, const PrimE
   CompareResult output = CompareResult::kUnknown;
 
   auto is_finished = [&output]() {
-    return output == CompareResult::kEQ || output == CompareResult::kLT ||
-           output == CompareResult::kGT;
+    return output == CompareResult::kInconsistent || output == CompareResult::kEQ ||
+           output == CompareResult::kLT || output == CompareResult::kGT;
   };
 
   output = output & TryCompare(x - y, 0);
@@ -209,6 +209,9 @@ CompareResult RewriteSimplifier::Impl::TryCompare(const PrimExpr& x, int64_t val
     }
   }
   ConstIntBound dbound = analyzer_->const_int_bound(diff);
+  if (dbound->min_value > dbound->max_value) {
+    return CompareResult::kInconsistent;
+  }
   if (dbound->min_value == val && dbound->max_value == val) {
     return CompareResult::kEQ;
   }
@@ -1273,11 +1276,13 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::MinObj* op,
     // constant int bound
     ConstIntBound a_bound = analyzer_->const_int_bound(op->a);
     ConstIntBound b_bound = analyzer_->const_int_bound(op->b);
-    if (a_bound->max_value <= b_bound->min_value) {
-      return op->a;
-    }
-    if (b_bound->max_value <= a_bound->min_value) {
-      return op->b;
+    if (a_bound->min_value <= a_bound->max_value && b_bound->min_value <= b_bound->max_value) {
+      if (a_bound->max_value <= b_bound->min_value) {
+        return op->a;
+      }
+      if (b_bound->max_value <= a_bound->min_value) {
+        return op->b;
+      }
     }
 
     // constant comparison
@@ -1452,11 +1457,13 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::MaxObj* op,
     // constant int bound
     ConstIntBound a_bound = analyzer_->const_int_bound(op->a);
     ConstIntBound b_bound = analyzer_->const_int_bound(op->b);
-    if (a_bound->min_value >= b_bound->max_value) {
-      return op->a;
-    }
-    if (b_bound->min_value >= a_bound->max_value) {
-      return op->b;
+    if (a_bound->min_value <= a_bound->max_value && b_bound->min_value <= b_bound->max_value) {
+      if (a_bound->min_value >= b_bound->max_value) {
+        return op->a;
+      }
+      if (b_bound->min_value >= a_bound->max_value) {
+        return op->b;
+      }
     }
 
     // constant comparison

@@ -243,7 +243,7 @@ class ConstIntBoundAnalyzer::Impl final
    * \return The processed entry
    */
   std::optional<Entry> AssumeNoZeroDivisor(Entry divisor) {
-    if (divisor.is_const(0)) {
+    if (divisor.is_const(0) || divisor.min_value > divisor.max_value) {
       return std::nullopt;
     }
     // NOTE: here we make the assumption that
