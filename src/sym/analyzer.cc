@@ -77,36 +77,80 @@ ConstraintContext AnalyzerObj::GetConstraintContext() const {
 
 namespace detail {
 namespace {
-// Normalize empty captured children to their source and captured prefix. This
-// token is private to the coordinator; backends only see ordered facts.
-struct ContextPosition {
+// Non-empty prefix segment in a ConstraintContext ancestor chain.
+struct ContextSegment {
   const ConstraintContextObj* source;
   int64_t prefix;
-
-  bool operator==(const ContextPosition& other) const {
-    return source == other.source && prefix == other.prefix;
-  }
 };
+
+// Compute the shared prefix length (LCA) between two flattened context chains.
+int64_t CommonPrefixLength(const std::vector<ContextSegment>& lhs,
+                           const std::vector<ContextSegment>& rhs) {
+  int64_t common = 0;
+  size_t i = 0;
+  while (i < lhs.size() && i < rhs.size() && lhs[i].source == rhs[i].source) {
+    if (lhs[i].prefix == rhs[i].prefix) {
+      common += lhs[i].prefix;
+      ++i;
+    } else {
+      common += std::min(lhs[i].prefix, rhs[i].prefix);
+      break;
+    }
+  }
+  return common;
+}
 }  // namespace
 }  // namespace detail
 
 void AnalyzerObj::SyncConstraintContext(const ConstraintContext& context) {
   TVM_FFI_CHECK(!synchronizing_ && active_queries_ == 0, RuntimeError)
       << "Cannot synchronize an Analyzer during its active query or synchronization";
-  auto position = [](const ConstraintContextObj* source, int64_t prefix) {
-    while (prefix == 0 && source->parent_) {
+
+  auto collect_segments = [](const ConstraintContextObj* source, int64_t prefix,
+                             std::vector<detail::ContextSegment>* out) {
+    out->clear();
+    while (source != nullptr) {
+      if (prefix > 0) {
+        out->push_back(detail::ContextSegment{source, prefix});
+      }
       prefix = source->parent_prefix_size_;
       source = source->parent_.get();
     }
-    return detail::ContextPosition{source, prefix};
+    std::reverse(out->begin(), out->end());
+    int64_t total = 0;
+    for (const detail::ContextSegment& seg : *out) total += seg.prefix;
+    return total;
   };
-  auto next_position = position(context.get(), context->LocalSize());
-  auto old_position = position(last_snapshot_.get(), last_snapshot_->LocalSize());
-  if (next_position == old_position) return;
+  auto for_each_in_range = [](const std::vector<detail::ContextSegment>& segments, int64_t begin,
+                              int64_t end, auto&& f) {
+    if (begin >= end) return;
+    int64_t offset = 0;
+    for (const detail::ContextSegment& seg : segments) {
+      int64_t seg_end = offset + seg.prefix;
+      if (seg_end > begin && offset < end) {
+        int64_t lo = std::max<int64_t>(0, begin - offset);
+        int64_t hi = std::min<int64_t>(seg.prefix, end - offset);
+        for (int64_t idx = lo; idx < hi; ++idx) {
+          const Constraint constraint = seg.source->constraints_[idx];
+          f(constraint);
+        }
+      }
+      offset = seg_end;
+      if (offset >= end) break;
+    }
+  };
+
+  std::vector<detail::ContextSegment> old_segments;
+  std::vector<detail::ContextSegment> next_segments;
+  int64_t old_total =
+      collect_segments(last_snapshot_.get(), last_snapshot_->LocalSize(), &old_segments);
+  int64_t next_total = collect_segments(context.get(), context->LocalSize(), &next_segments);
+  int64_t common = detail::CommonPrefixLength(old_segments, next_segments);
+  if (common == old_total && common == next_total) return;
 
   // Stable Var identities have one definition in a premise environment.
   std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> definitions;
-  context->ForEach([&](const Constraint& fact) {
+  for_each_in_range(next_segments, 0, next_total, [&](const Constraint& fact) {
     ffi::Optional<Var> var;
     if (const auto* binding = fact.as<BindingConstraintObj>()) var = binding->var;
     if (const auto* range = fact.as<RangeConstraintObj>()) var = range->var;
@@ -117,32 +161,35 @@ void AnalyzerObj::SyncConstraintContext(const ConstraintContext& context) {
 
   ConstraintContext next = context->Snapshot();  // One shared capture per change.
   synchronizing_ = true;
-  bool additive = next_position.source == old_position.source
-                      ? next_position.prefix >= old_position.prefix
-                      : next_position.source->parent_ &&
-                            position(next_position.source->parent_.get(),
-                                     next_position.source->parent_prefix_size_) == old_position;
-  if (additive) {
-    int64_t begin = next_position.source == old_position.source ? old_position.prefix : 0;
-    for (int64_t i = begin; i < next_position.prefix; ++i)
-      IngestConstraint(next_position.source->constraints_[i]);
+  if (common == old_total) {
+    // Purely additive transition (including multi-hop snapshots): append delta to all backends.
+    for_each_in_range(next_segments, old_total, next_total, [&](const Constraint& fact) {
+      z3_prover.BeginFrame();
+      IngestConstraint(fact, /*include_z3=*/true);
+    });
   } else {
-    // Reset ALL peers before ordered replay. A binding may query its peers,
-    // which must agree on the valid prefix rather than retain removed facts.
+    // Roll back Z3 incrementally to the shared LCA prefix instead of destroying its context.
+    z3_prover.PopToFrame(static_cast<size_t>(common));
+    // Reset native backends before ordered replay so peers agree on the valid prefix.
     const_int_bound.Reset();
     modular_set.Reset();
     rewrite_simplify.Reset();
     canonical_simplify.Reset();
     int_set.Reset();
-    z3_prover.Reset();
-    next->ForEach([&](const Constraint& fact) { IngestConstraint(fact); });
+    for_each_in_range(next_segments, 0, common, [&](const Constraint& fact) {
+      IngestConstraint(fact, /*include_z3=*/false);
+    });
+    for_each_in_range(next_segments, common, next_total, [&](const Constraint& fact) {
+      z3_prover.BeginFrame();
+      IngestConstraint(fact, /*include_z3=*/true);
+    });
   }
   last_snapshot_ = std::move(next);
   synchronizing_ = false;
   // An exception ends this analyzer's lifetime; partially updated state is not reusable.
 }
 
-void AnalyzerObj::IngestBinding(const Var& var, const PrimExpr& expr) {
+void AnalyzerObj::IngestBinding(const Var& var, const PrimExpr& expr, bool include_z3) {
   PrimExpr value = canonical_simplify(expr);
   value = rewrite_simplify(value);
   const_int_bound.IngestBinding(var, value);
@@ -150,17 +197,17 @@ void AnalyzerObj::IngestBinding(const Var& var, const PrimExpr& expr) {
   rewrite_simplify.IngestBinding(var, value, expr);
   canonical_simplify.IngestBinding(var, value);
   int_set.IngestBinding(var, value);
-  z3_prover.IngestBinding(var, expr);
+  if (include_z3) z3_prover.IngestBinding(var, expr);
 }
 
-void AnalyzerObj::IngestBinding(const Var& var, const Range& range) {
+void AnalyzerObj::IngestBinding(const Var& var, const Range& range, bool include_z3) {
   if (prim::IsOne(range->extent)) {
-    IngestBinding(var, range->begin);
+    IngestBinding(var, range->begin, include_z3);
   } else {
     const_int_bound.IngestBinding(var, range);
     int_set.IngestBinding(var, range);
     rewrite_simplify.IngestBinding(var, range);
-    z3_prover.IngestBinding(var, range);
+    if (include_z3) z3_prover.IngestBinding(var, range);
   }
 }
 
@@ -184,15 +231,15 @@ PrimExpr PredicateTruth(const PrimExpr& expression) {
 }
 }  // namespace
 
-void AnalyzerObj::IngestConstraint(const Constraint& fact) {
+void AnalyzerObj::IngestConstraint(const Constraint& fact, bool include_z3) {
   if (const auto* binding = fact.as<BindingConstraintObj>()) {
     // A captured mutable load is data, not an enduring substitution to a future load.
     if (SideEffect(binding->value) <= CallEffectKind::kPure)
-      IngestBinding(binding->var, binding->value);
+      IngestBinding(binding->var, binding->value, include_z3);
   } else if (const auto* range = fact.as<RangeConstraintObj>()) {
     if (SideEffect(range->range->begin) <= CallEffectKind::kPure &&
         SideEffect(range->range->extent) <= CallEffectKind::kPure)
-      IngestBinding(range->var, range->range);
+      IngestBinding(range->var, range->range, include_z3);
   } else if (const auto* predicate = fact.as<PredicateConstraintObj>()) {
     const bool is_assume = predicate->assume_always;
     const auto facts = PreparePredicate(predicate->condition, is_assume);
@@ -203,7 +250,7 @@ void AnalyzerObj::IngestConstraint(const Constraint& fact) {
         int_set.IngestPredicate(condition);
       }
       rewrite_simplify.IngestPredicate(condition, is_assume);
-      z3_prover.IngestPredicate(condition, is_assume);
+      if (include_z3) z3_prover.IngestPredicate(condition, is_assume);
     }
   }
 }
@@ -390,9 +437,8 @@ bool AnalyzerObj::CanProve(const PrimExpr& expr, ProofStrength strength) {
       pos_diff = ptr_ge->a - ptr_ge->b;
       lower_bound = 0;
     }
-    if (pos_diff &&
-        (!pos_diff.value().ty().MatchesCode(DLDataTypeCode::kDLUInt) ||
-         AllowUIntAsIndex::Enabled())) {
+    if (pos_diff && (!pos_diff.value().ty().MatchesCode(DLDataTypeCode::kDLUInt) ||
+                     AllowUIntAsIndex::Enabled())) {
       IntSet iset = this->int_set(this->Simplify(pos_diff.value()));
       if (iset.HasLowerBound()) {
         ConstIntBound relaxed_lower_bound = this->const_int_bound(this->Simplify(iset.min()));

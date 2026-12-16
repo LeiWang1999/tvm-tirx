@@ -29,6 +29,7 @@
 
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_hash.h>
+#include <tvm/ir/analysis.h>
 #include <tvm/ir/expr.h>
 #include <tvm/ir/expr_functor.h>
 #include <tvm/ir/prim/expr.h>
@@ -37,6 +38,7 @@
 #include <tvm/sym/analyzer.h>
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cstdint>
 #include <map>
@@ -140,6 +142,9 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
       free_slots_.pop_back();
       z3_pool_[it->second] = z3_expr;
     }
+    if (let_depth_ == 0 && !solver_level_memo_keys_.empty()) {
+      solver_level_memo_keys_.back().push_back(expr);
+    }
   }
 
   void MemoErase(const PrimExpr& expr) {
@@ -181,16 +186,14 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     // creating the solver (and translating every IngestBinding into Z3 constraints)
     // eagerly made every Analyzer pay Z3's initialization cost up front.
     // Until the first operation that actually needs the solver,
-    // IngestBinding/AddPredicate only journal their arguments into scope_stack_.
-    scope_stack_.push_back({});
-    scope_side_effects_.push_back({});
+    // IngestBinding/AddPredicate only journal their arguments into journal_.
     // use rlimit, not timeout to ensure deterministic behavior
     SetRLimit(100000U);
   }
 
-  // Materialize only on a proving/debug query. The single root journal records
-  // the accepted binding/predicate order; additive sync extends it and removal
-  // replaces it. Temporary query predicates are supplied as check assumptions.
+  // Materialize only on a proving/debug query. Journaled bindings are expanded
+  // on demand (cone of influence) when referenced by an active predicate or query,
+  // avoiding expensive SMT translation of unreferenced Let bindings.
   void Materialize() {
     if (solver) return;
     // The solver gets its own context: verdicts under the deterministic
@@ -208,22 +211,32 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     // The constructor always sets a budget. UINT_MAX is also a valid explicit
     // budget; only zero requests unlimited resources.
     solver->set("rlimit", rlimit);
-    TVM_FFI_ICHECK_EQ(scope_side_effects_.size(), scope_stack_.size());
-    for (size_t scope_index = 0; scope_index < scope_stack_.size(); ++scope_index) {
-      for (const Scope& entry : scope_stack_[scope_index]) {
-        switch (entry.kind) {
-          case Scope::BindValue:
-            ApplyBindValue(entry.var.value(), entry.value.value());
-            break;
-          case Scope::BindRange:
-            ApplyBindRange(entry.var.value(), entry.begin.value(), entry.extent.value());
-            break;
-          case Scope::Constraint:
-            ApplyConstraint(entry.constraint.value(), entry.is_assume, scope_index);
-            break;
+    entry_asserted_.assign(journal_.size(), false);
+    level_start_frame_.clear();
+    solver_level_asserted_entries_.assign(1, {});
+    solver_level_memo_keys_.assign(1, {});
+
+    size_t num_frames = frame_entry_begin_.size();
+    for (size_t f = 0; f < num_frames; ++f) {
+      size_t begin = frame_entry_begin_[f];
+      size_t end = (f + 1 < num_frames) ? frame_entry_begin_[f + 1] : journal_.size();
+      size_t frame_boundary = f + 1;
+      in_historical_replay_ = (frame_boundary < num_frames);
+      for (size_t i = begin; i < end; ++i) {
+        const JournalEntry& entry = journal_[i];
+        if (entry.kind == JournalEntry::Constraint) {
+          EnsureBindingsForExpr(entry.constraint.value(), frame_boundary);
+          EnsureFramePushed(frame_boundary);
+          entry_asserted_[i] = true;
+          solver_level_asserted_entries_.back().push_back(i);
+          ApplyConstraint(entry.constraint.value(), entry.is_assume);
+        } else if (MemoGet(entry.var.value().as_or_throw<PrimExpr>()) != nullptr) {
+          // A preceding predicate already mentioned this variable; pull its binding in now.
+          EnsureBindingsForSeedVars({entry.var.value().get()}, frame_boundary);
         }
       }
     }
+    in_historical_replay_ = false;
   }
 
   /// @brief Create a Free z3 expression from a primitive-valued ExprObj.
@@ -250,7 +263,7 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     }
   }
 
-  struct Scope {
+  struct JournalEntry {
     enum Kind {
       BindValue,
       BindRange,
@@ -262,41 +275,219 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     ffi::Optional<PrimExpr> extent;
     ffi::Optional<PrimExpr> constraint;
     /// Assume-mode constraints keep side-effectful expressions memoized for
-    /// the lifetime of their scope. This flag preserves that behavior during
-    /// deferred replay.
+    /// the lifetime of their frame.
     bool is_assume = false;
+    /// ConstraintContext frame index (0-based) that introduced this entry.
+    size_t frame_id = 0;
   };
 
-  /// @brief scope_stack memorizes existing constraint and bindings
-  ///        to generate SMTLIB2 representation with comments
-  std::vector<std::vector<Scope>> scope_stack_;
+  /// @brief Ordered premise journal across all accepted ConstraintContext frames.
+  std::vector<JournalEntry> journal_;
 
-  /// @brief Per-scope memoized side-effect expressions, parallel to scope_stack_.
-  std::vector<std::vector<PrimExpr>> scope_side_effects_;
+  /// @brief Starting index in journal_ for each ConstraintContext frame.
+  std::vector<size_t> frame_entry_begin_;
 
-  // Context premises append to one ordered journal. Removal clears the whole
-  // journal and solver. Temporary query predicates never enter this journal.
+  /// @brief Active BindValue / BindRange lookup by VarObj identity -> journal_ index.
+  std::unordered_map<const VarObj*, size_t> var_to_journal_;
+
+  /// @brief Parallel to journal_ while solver is materialized: true iff asserted.
+  std::vector<bool> entry_asserted_;
+
+  /// @brief Frame count frontier (1-based) for each pushed Z3 solver level (levels 1..N).
+  std::vector<size_t> level_start_frame_;
+
+  /// @brief Journal indices asserted at each solver level (0 = base, 1..N = pushed).
+  std::vector<std::vector<size_t>> solver_level_asserted_entries_;
+
+  /// @brief Memo keys inserted at each solver level (erased LIFO on pop).
+  std::vector<std::vector<PrimExpr>> solver_level_memo_keys_;
+
+  void EnsureFramePushed(size_t frame_boundary) {
+    if (frame_boundary == 0) return;
+    if (level_start_frame_.empty() || level_start_frame_.back() < frame_boundary) {
+      solver->push();
+      level_start_frame_.push_back(frame_boundary);
+      solver_level_asserted_entries_.emplace_back();
+      solver_level_memo_keys_.emplace_back();
+    }
+  }
+
+  void EnsureBindingsForSeedVars(const std::vector<const VarObj*>& seed_vars,
+                                 size_t frame_boundary) {
+    if (var_to_journal_.empty() || seed_vars.empty()) return;
+    std::vector<size_t> to_assert;
+    std::unordered_set<size_t> queued;
+    std::vector<const VarObj*> worklist(seed_vars.begin(), seed_vars.end());
+    size_t head = 0;
+    while (head < worklist.size()) {
+      const VarObj* var = worklist[head++];
+      auto it = var_to_journal_.find(var);
+      if (it == var_to_journal_.end()) continue;
+      size_t idx = it->second;
+      if (idx >= journal_.size() || journal_[idx].frame_id >= frame_boundary ||
+          entry_asserted_[idx] || !queued.insert(idx).second) {
+        continue;
+      }
+      to_assert.push_back(idx);
+      const JournalEntry& entry = journal_[idx];
+      auto enqueue_expr = [&](const PrimExpr& e) {
+        for (const Var& dep : UndefinedVars(e)) {
+          worklist.push_back(dep.get());
+        }
+      };
+      if (entry.kind == JournalEntry::BindValue) {
+        enqueue_expr(entry.value.value());
+      } else if (entry.kind == JournalEntry::BindRange) {
+        enqueue_expr(entry.begin.value());
+        enqueue_expr(entry.extent.value());
+      }
+    }
+    if (to_assert.empty()) return;
+    // Replay needed bindings in original journal order so Z3 AST-IDs stay deterministic.
+    std::sort(to_assert.begin(), to_assert.end());
+    EnsureFramePushed(frame_boundary);
+    for (size_t idx : to_assert) {
+      if (entry_asserted_[idx]) continue;
+      entry_asserted_[idx] = true;
+      solver_level_asserted_entries_.back().push_back(idx);
+      const JournalEntry& entry = journal_[idx];
+      if (entry.kind == JournalEntry::BindValue) {
+        ApplyBindValue(entry.var.value(), entry.value.value());
+      } else if (entry.kind == JournalEntry::BindRange) {
+        ApplyBindRange(entry.var.value(), entry.begin.value(), entry.extent.value());
+      }
+    }
+  }
+
+  void EnsureBindingsForExpr(const PrimExpr& expr, size_t frame_boundary) {
+    if (var_to_journal_.empty()) return;
+    ffi::Array<Var> vars = UndefinedVars(expr);
+    if (vars.empty()) return;
+    std::vector<const VarObj*> seed;
+    seed.reserve(vars.size());
+    for (const Var& v : vars) seed.push_back(v.get());
+    EnsureBindingsForSeedVars(seed, frame_boundary);
+  }
+
+  void EnsureBindingsForTempPredicates(const std::vector<Constraint>& predicates,
+                                       size_t frame_boundary) {
+    if (var_to_journal_.empty() || predicates.empty()) return;
+    std::vector<const VarObj*> seed;
+    auto collect = [&](const PrimExpr& e) {
+      for (const Var& v : UndefinedVars(e)) seed.push_back(v.get());
+    };
+    for (const Constraint& fact : predicates) {
+      if (const auto* binding = fact.as<BindingConstraintObj>()) {
+        if (IsZ3SupportedExpr(binding->var.get()) && IsZ3SupportedExpr(binding->value.get())) {
+          seed.push_back(binding->var.get());
+          collect(binding->value);
+        }
+      } else if (const auto* predicate = fact.as<PredicateConstraintObj>()) {
+        if (IsZ3SupportedExpr(predicate->condition.get())) {
+          collect(predicate->condition);
+        }
+      }
+    }
+    EnsureBindingsForSeedVars(seed, frame_boundary);
+  }
+
+  void EnsureAllBindings(size_t frame_boundary) {
+    if (var_to_journal_.empty()) return;
+    std::vector<size_t> to_assert;
+    for (size_t i = 0; i < journal_.size(); ++i) {
+      if (journal_[i].frame_id >= frame_boundary || entry_asserted_[i]) continue;
+      if (journal_[i].kind == JournalEntry::BindValue ||
+          journal_[i].kind == JournalEntry::BindRange) {
+        to_assert.push_back(i);
+      }
+    }
+    if (to_assert.empty()) return;
+    EnsureFramePushed(frame_boundary);
+    for (size_t idx : to_assert) {
+      if (entry_asserted_[idx]) continue;
+      entry_asserted_[idx] = true;
+      solver_level_asserted_entries_.back().push_back(idx);
+      const JournalEntry& entry = journal_[idx];
+      if (entry.kind == JournalEntry::BindValue) {
+        ApplyBindValue(entry.var.value(), entry.value.value());
+      } else if (entry.kind == JournalEntry::BindRange) {
+        ApplyBindRange(entry.var.value(), entry.begin.value(), entry.extent.value());
+      }
+    }
+  }
+
+  void BeginFrame() { frame_entry_begin_.push_back(journal_.size()); }
+
+  void PopToFrame(size_t target_frames) {
+    TVM_FFI_ICHECK_LE(target_frames, frame_entry_begin_.size());
+    if (target_frames == frame_entry_begin_.size()) return;
+    size_t target_journal_size = frame_entry_begin_[target_frames];
+    for (size_t i = target_journal_size; i < journal_.size(); ++i) {
+      if (journal_[i].kind == JournalEntry::BindValue ||
+          journal_[i].kind == JournalEntry::BindRange) {
+        var_to_journal_.erase(journal_[i].var.value().get());
+      }
+    }
+    journal_.resize(target_journal_size);
+    frame_entry_begin_.resize(target_frames);
+
+    if (!solver) return;
+    size_t pop_count = 0;
+    while (!level_start_frame_.empty() && level_start_frame_.back() > target_frames) {
+      for (size_t idx : solver_level_asserted_entries_.back()) {
+        if (idx < entry_asserted_.size()) {
+          entry_asserted_[idx] = false;
+        }
+      }
+      const auto& keys = solver_level_memo_keys_.back();
+      for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
+        MemoErase(*it);
+      }
+      level_start_frame_.pop_back();
+      solver_level_asserted_entries_.pop_back();
+      solver_level_memo_keys_.pop_back();
+      ++pop_count;
+    }
+    if (pop_count > 0) {
+      solver->pop(static_cast<unsigned>(pop_count));
+    }
+    entry_asserted_.resize(target_journal_size);
+  }
+
+  size_t CurrentFrameId() const {
+    return frame_entry_begin_.empty() ? 0 : frame_entry_begin_.size() - 1;
+  }
+
+  // Context premises append to the active frame. Temporary query predicates never enter journal_.
   void AddPredicate(const PrimExpr& constraint, bool is_assume) {
-    scope_stack_.back().push_back(Scope{Scope::Constraint, std::nullopt, std::nullopt, std::nullopt,
-                                        std::nullopt, constraint, is_assume});
-    if (solver) ApplyConstraint(constraint, is_assume, scope_side_effects_.size() - 1);
+    size_t idx = journal_.size();
+    journal_.push_back(JournalEntry{JournalEntry::Constraint, std::nullopt, std::nullopt,
+                                    std::nullopt, std::nullopt, constraint, is_assume,
+                                    CurrentFrameId()});
+    if (!solver) return;
+    entry_asserted_.push_back(false);
+    size_t frame_boundary = frame_entry_begin_.size();
+    EnsureBindingsForExpr(constraint, frame_boundary);
+    EnsureFramePushed(frame_boundary);
+    entry_asserted_[idx] = true;
+    solver_level_asserted_entries_.back().push_back(idx);
+    ApplyConstraint(constraint, is_assume);
   }
 
   /// @brief Assert the next accepted predicate in the materialized solver.
-  void ApplyConstraint(const PrimExpr& constraint, bool is_assume, size_t scope_index) {
+  void ApplyConstraint(const PrimExpr& constraint, bool is_assume) {
     this->is_assume = is_assume;
     solver->add(VisitBool(constraint));
     this->is_assume = false;
     auto side_effect_exprs = std::move(side_effect_exprs_);
     side_effect_exprs_.clear();
-    if (is_assume) {
-      auto& keep = scope_side_effects_[scope_index];
-      keep.insert(keep.end(), side_effect_exprs.begin(), side_effect_exprs.end());
-    } else {
+    if (!is_assume) {
       for (const PrimExpr& expr : side_effect_exprs) {
         MemoErase(expr);
       }
     }
+    // When is_assume is true, side-effect expressions remain in memo_ until this
+    // solver level is popped via solver_level_memo_keys_.
   }
 
   /// @brief Check trivil bad cases, return true if the expr is a bad case
@@ -348,10 +539,14 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     // solver) must degrade to "cannot prove" instead of escaping to the caller.
     try {
       if (!IsZ3SupportedExpr(expr.get())) return false;
-      // The trivial-bad-case check below consults the memo (IsFreeNode), so
-      // the journal must be replayed first for it to see the bound vars.
+      // Pull in bindings referenced by the query before the trivial-bad-case check,
+      // which consults the memo (IsFreeNode) to recognize bound expressions.
       Materialize();
+      size_t cur_frames = frame_entry_begin_.size();
+      EnsureBindingsForTempPredicates(temporary_predicates, cur_frames);
+      EnsureBindingsForExpr(expr, cur_frames);
       if (temporary_predicates.empty() && CheckTrivilBadCases(expr)) return false;
+      EnsureFramePushed(cur_frames);
       z3::expr_vector constr = TemporaryAssumptions(temporary_predicates);
       constr.push_back(!ConvertBool(expr));
       auto result = solver->check(constr);
@@ -365,13 +560,19 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     }
   }
 
-  // Binding translations are context-derived. A reset discards both the raw
-  // journal and translations; temporary assumptions never alter that journal.
+  // Binding translations are demand-driven: journal the binding now and only
+  // translate into Z3 if the variable is already live or later referenced.
   void IngestBinding(const Var& var, const PrimExpr& value, bool allow_override = false) {
     if (!IsZ3SupportedExpr(var.get())) return;
-    scope_stack_.back().push_back(Scope{Scope::BindValue, var, value});
-    if (!solver) return;  // journaled; translated when the solver materializes
-    ApplyBindValue(var, value);
+    size_t idx = journal_.size();
+    journal_.push_back(JournalEntry{JournalEntry::BindValue, var, value, std::nullopt, std::nullopt,
+                                    std::nullopt, false, CurrentFrameId()});
+    var_to_journal_[var.get()] = idx;
+    if (!solver) return;
+    entry_asserted_.push_back(false);
+    if (MemoGet(var.as_or_throw<PrimExpr>()) != nullptr) {
+      EnsureBindingsForSeedVars({var.get()}, frame_entry_begin_.size());
+    }
   }
 
   void ApplyBindValue(const Var& var, const PrimExpr& value) {
@@ -385,10 +586,15 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
   /// @brief Journal a variable range
   void IngestBinding(const Var& var, const Range& range, bool allow_override = false) {
     if (!IsZ3SupportedExpr(var.get())) return;
-    scope_stack_.back().push_back(
-        Scope{Scope::BindRange, var, std::nullopt, range->begin, range->extent});
-    if (!solver) return;  // journaled; translated when the solver materializes
-    ApplyBindRange(var, range->begin, range->extent);
+    size_t idx = journal_.size();
+    journal_.push_back(JournalEntry{JournalEntry::BindRange, var, std::nullopt, range->begin,
+                                    range->extent, std::nullopt, false, CurrentFrameId()});
+    var_to_journal_[var.get()] = idx;
+    if (!solver) return;
+    entry_asserted_.push_back(false);
+    if (MemoGet(var.as_or_throw<PrimExpr>()) != nullptr) {
+      EnsureBindingsForSeedVars({var.get()}, frame_entry_begin_.size());
+    }
   }
 
   void ApplyBindRange(const Var& var, const PrimExpr& begin, const PrimExpr& extent) {
@@ -427,24 +633,31 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     z3_pool_.clear();
     free_slots_.clear();
     side_effect_exprs_.clear();
-    for (auto& effects : scope_side_effects_) effects.clear();
+    entry_asserted_.clear();
+    level_start_frame_.clear();
+    solver_level_asserted_entries_.clear();
+    solver_level_memo_keys_.clear();
     ns = Namespace();
     ctx.reset();
     is_assume = false;
+    let_depth_ = 0;
+    in_historical_replay_ = false;
   }
 
   void Reset() {
     ResetSolver();
-    scope_side_effects_ = {{}};
-    scope_stack_ = {{}};
+    journal_.clear();
+    frame_entry_begin_.clear();
+    var_to_journal_.clear();
   }
 
   void CopyFrom(const Self& other_) {
     // Copy the complete raw journal, not flattened solver assertions or handles
     // into another context. The independent copy stays lazy and replays in order.
     Reset();
-    scope_stack_ = other_.scope_stack_;
-    scope_side_effects_.assign(scope_stack_.size(), {});
+    journal_ = other_.journal_;
+    frame_entry_begin_ = other_.frame_entry_begin_;
+    var_to_journal_ = other_.var_to_journal_;
     timeout_ms = other_.timeout_ms;
     rlimit = other_.rlimit;
   }
@@ -482,21 +695,19 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
   }
 
   void AddScopeDebugMsg(std::ostream& ss) {
-    for (const auto& scope : scope_stack_) {
-      ss << "; Entering Scope\n";
-      for (const auto& s : scope) {
-        switch (s.kind) {
-          case Scope::Constraint:
-            ss << "; constraint: " << s.constraint.value() << "\n";
-            break;
-          case Scope::BindValue:
-            ss << "; bind value: " << s.var.value() << " = " << s.value.value() << "\n";
-            break;
-          case Scope::BindRange:
-            ss << "; bind range: " << s.var.value() << " in [" << s.begin.value() << ", "
-               << s.begin.value() + s.extent.value() << ")\n";
-            break;
-        }
+    ss << "; Entering Scope\n";
+    for (const auto& s : journal_) {
+      switch (s.kind) {
+        case JournalEntry::Constraint:
+          ss << "; constraint: " << s.constraint.value() << "\n";
+          break;
+        case JournalEntry::BindValue:
+          ss << "; bind value: " << s.var.value() << " = " << s.value.value() << "\n";
+          break;
+        case JournalEntry::BindRange:
+          ss << "; bind range: " << s.var.value() << " in [" << s.begin.value() << ", "
+             << s.begin.value() + s.extent.value() << ")\n";
+          break;
       }
     }
   }
@@ -506,6 +717,14 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
                          const std::vector<Constraint>& temporary_predicates) {
     try {
       Materialize();
+      size_t cur_frames = frame_entry_begin_.size();
+      if (expr) {
+        EnsureBindingsForTempPredicates(temporary_predicates, cur_frames);
+        EnsureBindingsForExpr(*expr, cur_frames);
+      } else {
+        EnsureAllBindings(cur_frames);
+      }
+      EnsureFramePushed(cur_frames);
       z3::expr_vector assumptions = TemporaryAssumptions(temporary_predicates);
       if (expr) assumptions.push_back(!ConvertBool(*expr));
       std::stringstream ss;
@@ -536,6 +755,10 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
   ffi::String GetModel(const PrimExpr& expr, const std::vector<Constraint>& temporary_predicates) {
     try {
       Materialize();
+      size_t cur_frames = frame_entry_begin_.size();
+      EnsureBindingsForTempPredicates(temporary_predicates, cur_frames);
+      EnsureBindingsForExpr(expr, cur_frames);
+      EnsureFramePushed(cur_frames);
       z3::expr_vector assumptions = TemporaryAssumptions(temporary_predicates);
       assumptions.push_back(!ConvertBool(expr));
       solver->set("model", true);
@@ -588,6 +811,10 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     std::vector<int64_t> found_values;
     try {
       Materialize();
+      size_t cur_frames = frame_entry_begin_.size();
+      EnsureBindingsForTempPredicates(temporary_predicates, cur_frames);
+      EnsureBindingsForSeedVars({var.get()}, cur_frames);
+      EnsureFramePushed(cur_frames);
       z3::expr_vector assumptions = TemporaryAssumptions(temporary_predicates);
       z3::expr z3_var = ConvertInt(var.as_or_throw<PrimExpr>());
       solver->set("model", true);
@@ -665,6 +892,8 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
 
   std::vector<PrimExpr> side_effect_exprs_;
   bool is_assume = false;
+  int let_depth_ = 0;
+  bool in_historical_replay_ = false;
 
   z3::expr ConvertBool(const PrimExpr& e, bool is_assume = false) {
     this->is_assume = is_assume;
@@ -793,12 +1022,14 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
       decltype(free_slots_) free_slots;
       decltype(side_effect_exprs_) side_effects;
       ~RestoreMemo() {
+        --self->let_depth_;
         self->memo_ = std::move(memo);
         self->z3_pool_ = std::move(pool);
         self->free_slots_ = std::move(free_slots);
         self->side_effect_exprs_ = std::move(side_effects);
       }
     } restore{this, memo_, z3_pool_, free_slots_, side_effect_exprs_};
+    ++let_depth_;
     memo_.clear();
     z3_pool_.clear();
     free_slots_.clear();
@@ -817,14 +1048,12 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     if (IsZ3SupportedExpr(op->value.get()) && IsZ3SupportedExpr(op)) {
       PrimType src_ty = op->value.ty();
       PrimType dst_ty = op->ty.as_or_throw<PrimType>();
-      bool safe_int_widen =
-          src_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
-          dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
-          src_ty.code() == dst_ty.code() && dst_ty.bits() >= src_ty.bits();
-      bool safe_bool_to_int =
-          src_ty.MatchesCode(DLDataTypeCode::kDLBool) &&
-          dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
-          (dst_ty.MatchesCode(DLDataTypeCode::kDLUInt) || dst_ty.bits() >= 2);
+      bool safe_int_widen = src_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                            dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                            src_ty.code() == dst_ty.code() && dst_ty.bits() >= src_ty.bits();
+      bool safe_bool_to_int = src_ty.MatchesCode(DLDataTypeCode::kDLBool) &&
+                              dst_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                              (dst_ty.MatchesCode(DLDataTypeCode::kDLUInt) || dst_ty.bits() >= 2);
       if (safe_int_widen || safe_bool_to_int) {
         return VisitInt(op->value);
       }
@@ -1007,6 +1236,26 @@ class Z3Prover::Impl final : tvm::ExprFunctor<z3::expr(const Expr&)> {
     unsigned bit_width = std::max(a.ty().bits(), b.ty().bits());
 
     if (IsZ3SupportedExpr(a.get()) && IsZ3SupportedExpr(b.get())) {
+      // For &, |, ^ on proven non-negative bounded operands in [0, 2^k) with
+      // k < bit_width, all bits at index >= k are zero in both operands and in
+      // the result (including the sign bit), so k-bit unsigned BV is bit-exact
+      // and avoids expensive wide int2bv/bv2int coupling in Z3's LIA solver.
+      if (let_depth_ == 0 && !in_historical_replay_ && bit_width > 1 && bit_width <= 64) {
+        ConstIntBound a_bd = analyzer->const_int_bound(a);
+        ConstIntBound b_bd = analyzer->const_int_bound(b);
+        if (a_bd->min_value >= 0 && b_bd->min_value >= 0 &&
+            a_bd->max_value != ConstIntBound::kPosInf &&
+            b_bd->max_value != ConstIntBound::kPosInf) {
+          uint64_t upper = static_cast<uint64_t>(std::max(a_bd->max_value, b_bd->max_value));
+          unsigned narrow_width =
+              std::max<unsigned>(1U, static_cast<unsigned>(std::bit_width(upper)));
+          if (narrow_width < bit_width) {
+            return z3::bv2int(op_func(z3::int2bv(narrow_width, VisitInt(a)),
+                                      z3::int2bv(narrow_width, VisitInt(b))),
+                              /*is_signed=*/false);
+          }
+        }
+      }
       bool is_signed = op->ty.as_or_throw<PrimType>().MatchesCode(DLDataTypeCode::kDLInt);
       return z3::bv2int(
           op_func(z3::int2bv(bit_width, VisitInt(a)), z3::int2bv(bit_width, VisitInt(b))),
@@ -1091,6 +1340,8 @@ void Z3Prover::Reset() {
   // Drop journal, solver, translations and names together; retain resource limits.
   impl_->Reset();
 }
+void Z3Prover::BeginFrame() { impl_->BeginFrame(); }
+void Z3Prover::PopToFrame(size_t frame_count) { impl_->PopToFrame(frame_count); }
 
 void Z3Prover::CopyFrom(const Z3Prover& other) { impl_->CopyFrom(*other.impl_); }
 ffi::String Z3Prover::GetStats() {
@@ -1160,6 +1411,8 @@ TVM_TIRX_DLL int64_t Z3Prover::CountSatisfyingValues(const Var& var, int64_t max
 void Z3Prover::Reset() {
   // The disabled backend has no context-derived state.
 }
+void Z3Prover::BeginFrame() {}
+void Z3Prover::PopToFrame(size_t frame_count) {}
 void Z3Prover::CopyFrom(const Z3Prover& other) {}
 ffi::String Z3Prover::GetStats() {
   detail::TempConstraintScope query(impl_->analyzer);

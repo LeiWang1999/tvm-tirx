@@ -528,6 +528,10 @@ class Z3Prover {
   friend class AnalyzerObj;
   // Clear facts, translations, and solver state; retain resource limits.
   void Reset();
+  // Start a new constraint frame corresponding to one ConstraintContext entry.
+  void BeginFrame();
+  // Roll back journal and materialized solver state to the first frame_count frames.
+  void PopToFrame(size_t frame_count);
   // Record a value binding after AnalyzerObj validates and orders the premises.
   void IngestBinding(const Var& var, const PrimExpr& expr);
   // Record a half-open variable range from the accepted premise prefix.
@@ -717,11 +721,11 @@ class TVM_TIRX_DLL AnalyzerObj : public ffi::Object {
   // Policy for DEFAULT-strength queries; explicit stronger queries can still use Z3.
   bool z3_default_fallback_{true};
   // Record a value binding after AnalyzerObj validates and orders the premises.
-  void IngestBinding(const Var& var, const PrimExpr& expr);
+  void IngestBinding(const Var& var, const PrimExpr& expr, bool include_z3 = true);
   // Record a half-open variable range from the accepted premise prefix.
-  void IngestBinding(const Var& var, const Range& range);
+  void IngestBinding(const Var& var, const Range& range, bool include_z3 = true);
   // Dispatch a supported pure premise to the participating backends.
-  void IngestConstraint(const Constraint& constraint);
+  void IngestConstraint(const Constraint& constraint, bool include_z3 = true);
   // Normalize and derive predicate facts using only the already valid prefix.
   std::vector<PrimExpr> PreparePredicate(const PrimExpr& condition, bool allow_effectful = false);
   // Accepted premise prefix, advanced after each fact during synchronization.

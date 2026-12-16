@@ -1170,5 +1170,91 @@ def test_z3_unsigned_bitwise_shift_arith_and_cast_soundness():
     assert solver_cast.check() == z3.sat
 
 
+def test_z3_demand_driven_bindings_and_lca_pop():
+    analyzer = Analyzer()
+    _require_z3(analyzer)
+
+    x = tirx.Var("x", "int32")
+    y = tirx.Var("y", "int32")
+    z = tirx.Var("z", "int32")
+    unused = tirx.Var("unused", "int32")
+    raw = tirx.Var("raw", "int32")
+
+    root = tvm_tirx.sym.ConstraintContext()
+    root.append(tvm_tirx.sym.RangeConstraint(x, tvm_tirx.ir.Range(0, 16)))
+    root.append(tvm_tirx.sym.BindingConstraint(y, x * 2))
+    root.append(tvm_tirx.sym.BindingConstraint(z, y + 1))
+    # Unreferenced binding with bitwise_xor must not enter SMT-LIB2 for unrelated queries.
+    root.append(
+        tvm_tirx.sym.BindingConstraint(
+            unused, tirx.if_then_else(raw >= 0, (raw // 4) ^ (raw % 4), 0)
+        )
+    )
+    analyzer.sync_constraint_context(root)
+
+    # Unrelated query does not materialize `unused`.
+    smt_query = analyzer.get_smtlib2(x >= 0)
+    assert "bvxor" not in smt_query
+
+    # Transitive dependency chain z -> y -> x is pulled in on demand.
+    assert analyzer.can_prove(z >= 1, SB)
+    assert analyzer.can_prove(z <= 31, SB)
+
+    # Sibling contexts share root via LCA pop without losing root facts or leaking sibling facts.
+    branch_a = root.snapshot()
+    branch_a.append(tvm_tirx.sym.PredicateConstraint(x >= 4))
+    analyzer.sync_constraint_context(branch_a)
+    assert analyzer.can_prove(z >= 9, SB)
+
+    branch_b = root.snapshot()
+    branch_b.append(tvm_tirx.sym.PredicateConstraint(x < 4))
+    analyzer.sync_constraint_context(branch_b)
+    assert not analyzer.can_prove(z >= 9, SB)
+    assert analyzer.can_prove(z <= 7, SB)
+
+    # Predicate-before-binding order also pulls in the later binding and rolls back cleanly.
+    late_var = tirx.Var("late_var", "int32")
+    late_src = tirx.Var("late_src", "int32")
+    branch_c = root.snapshot()
+    branch_c.append(tvm_tirx.sym.PredicateConstraint(late_var == 10))
+    analyzer.sync_constraint_context(branch_c)
+    assert not analyzer.can_prove(late_src == 5, SB)
+    branch_c_bound = branch_c.snapshot()
+    branch_c_bound.append(tvm_tirx.sym.BindingConstraint(late_var, late_src * 2))
+    analyzer.sync_constraint_context(branch_c_bound)
+    assert analyzer.can_prove(late_src == 5, SB)
+    analyzer.sync_constraint_context(branch_c)
+    assert not analyzer.can_prove(late_src == 5, SB)
+
+    # Full context dump with no query still materializes all accepted bindings.
+    assert "bvxor" in analyzer.get_smtlib2()
+
+
+def test_z3_narrow_bitwise_soundness_across_scope_pop():
+    analyzer = Analyzer()
+    _require_z3(analyzer)
+
+    a = tirx.Var("a", "int32")
+    b = tirx.Var("b", "int32")
+    root = tvm_tirx.sym.ConstraintContext()
+    analyzer.sync_constraint_context(root)
+
+    # Bounded non-negative operands in [0, 8) narrow to 3-bit unsigned BV and stay provable.
+    bounded = root.snapshot()
+    bounded.append(tvm_tirx.sym.RangeConstraint(a, tvm_tirx.ir.Range(0, 8)))
+    bounded.append(tvm_tirx.sym.RangeConstraint(b, tvm_tirx.ir.Range(0, 8)))
+    analyzer.sync_constraint_context(bounded)
+    smt_narrow = analyzer.get_smtlib2(tirx.bitwise_xor(a, b) < 8)
+    assert "int_to_bv 3" in smt_narrow
+    assert "ubv_to_int" in smt_narrow
+    assert analyzer.can_prove(tirx.bitwise_xor(a, b) < 8, SB)
+    assert analyzer.can_prove(tirx.bitwise_xor(a, b) >= 0, SB)
+
+    # After popping back to root, a and b can be negative; narrowed memo must be evicted.
+    analyzer.sync_constraint_context(root)
+    assert not analyzer.can_prove(tirx.bitwise_xor(a, b) >= 0, SB)
+    assert not analyzer.can_prove(tirx.bitwise_xor(a, b) < 8, SB)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
