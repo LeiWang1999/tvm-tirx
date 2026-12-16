@@ -1955,3 +1955,78 @@ def test_common_factor_no_int32_truncation():
     assert (
         analyzer.can_prove(v0_32 * tvm_tirx.ir.IntImm("int32", -(1 << 31)) != v1_32) is False
     )
+
+
+def test_cast_ramp_folds_when_proven_overflow_free():
+    Ramp = tvm_tirx.ir.prim.vector_expr.Ramp
+    Broadcast = tvm_tirx.ir.prim.vector_expr.Broadcast
+
+    tx = tvm_tirx.tirx.Var("tx", "int32")
+    stride64 = tvm_tirx.tirx.Var("stride64", "int64")
+    unbounded32 = tvm_tirx.tirx.Var("unbounded32", "int32")
+    idx64 = tvm_tirx.tirx.Var("idx64", "int64")
+
+    ctx = tvm_tirx.sym.ConstraintContext()
+    ctx.append(tvm_tirx.sym.RangeConstraint(tx, tvm_tirx.ir.Range(0, 64)))
+    ctx.append(tvm_tirx.sym.RangeConstraint(idx64, tvm_tirx.ir.Range(0, 1024)))
+    analyzer = tvm_tirx.sym.Analyzer()
+    analyzer.sync_constraint_context(ctx)
+
+    # Bounded int32 -> int64 widening folds into a Ramp and cascades into Ramp + Broadcast.
+    widened = tvm_tirx.tirx.Cast("int64x4", Ramp(tx * 4, 1, 4))
+    assert tvm_ffi.structural_equal(
+        analyzer.rewrite_simplify(widened),
+        Ramp(tvm_tirx.tirx.Cast("int64", tx * 4), tvm_tirx.ir.IntImm("int64", 1), 4),
+    )
+    added = Broadcast(stride64, 4) + widened
+    assert tvm_ffi.structural_equal(
+        analyzer.rewrite_simplify(added),
+        Ramp(
+            stride64 + tvm_tirx.tirx.Cast("int64", tx * 4),
+            tvm_tirx.ir.IntImm("int64", 1),
+            4,
+        ),
+    )
+
+    # Bounded negative stride also folds when all lanes fit in both types.
+    neg_stride = tvm_tirx.tirx.Cast("int64x4", Ramp(tx * 4 + 3, -1, 4))
+    assert tvm_ffi.structural_equal(
+        analyzer.rewrite_simplify(neg_stride),
+        Ramp(tvm_tirx.tirx.Cast("int64", tx * 4 + 3), tvm_tirx.ir.IntImm("int64", -1), 4),
+    )
+
+    # Bounded int64 -> int32 narrowing folds safely.
+    narrowed = tvm_tirx.tirx.Cast("int32x4", Ramp(idx64 * 4, tvm_tirx.ir.IntImm("int64", 1), 4))
+    assert tvm_ffi.structural_equal(
+        analyzer.rewrite_simplify(narrowed),
+        Ramp(tvm_tirx.tirx.Cast("int32", idx64 * 4), tvm_tirx.ir.IntImm("int32", 1), 4),
+    )
+
+    # Unbounded int32 base may wrap in int32 -> must NOT fold.
+    unbounded_cast = tvm_tirx.tirx.Cast("int64x4", Ramp(unbounded32, 1, 4))
+    assert tvm_ffi.structural_equal(analyzer.rewrite_simplify(unbounded_cast), unbounded_cast)
+
+    # Negative stride into unsigned target must NOT fold.
+    neg_to_uint = tvm_tirx.tirx.Cast("uint64x4", Ramp(tx + 10, -1, 4))
+    assert tvm_ffi.structural_equal(analyzer.rewrite_simplify(neg_to_uint), neg_to_uint)
+
+    # Signed-to-unsigned with potentially negative lane must NOT fold.
+    signed_neg = tvm_tirx.tirx.Cast("uint32x4", Ramp(tx - 1, 1, 4))
+    assert tvm_ffi.structural_equal(
+        analyzer.rewrite_simplify(signed_neg),
+        tvm_tirx.tirx.Cast("uint32x4", Ramp(tx + -1, 1, 4)),
+    )
+
+    # Floating destination must NOT fold.
+    float_cast = tvm_tirx.tirx.Cast("float32x4", Ramp(tx, 1, 4))
+    assert tvm_ffi.structural_equal(analyzer.rewrite_simplify(float_cast), float_cast)
+
+    # Contradictory bounds must NOT fold.
+    contra_ctx = tvm_tirx.sym.ConstraintContext()
+    n = tvm_tirx.tirx.Var("n", "int32")
+    contra_ctx.append(tvm_tirx.sym.PredicateConstraint(n >= 10))
+    contra_ctx.append(tvm_tirx.sym.PredicateConstraint(n <= 5))
+    contra_ana = tvm_tirx.sym.Analyzer()
+    contra_ana.sync_constraint_context(contra_ctx)
+    contra_cast = tvm_tirx.tirx.Cast("int64x4", Ramp(n, 1, 4))
+    assert tvm_ffi.structural_equal(contra_ana.rewrite_simplify(contra_cast), contra_cast)

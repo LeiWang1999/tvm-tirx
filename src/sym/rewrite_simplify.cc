@@ -53,6 +53,66 @@ TVM_FFI_INLINE bool IsVectorExpr(const ExprObj* expr) {
   return ty.IsScalableVector() || ty.IsFixedLengthVector();
 }
 
+std::optional<PrimExpr> TryFoldCastRamp(const prim::CastObj* op, AnalyzerObj* analyzer) {
+  const auto* ramp = op->value.as<prim::RampObj>();
+  if (!ramp) return std::nullopt;
+
+  PrimType dst_ty = op->ty.as_or_throw<PrimType>();
+  if (!dst_ty.IsFixedLengthVector()) return std::nullopt;
+
+  PrimType dst_elem_ty = dst_ty.WithLanes(1);
+  if (!dst_elem_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) ||
+      (dst_elem_ty.bits() != 32 && dst_elem_ty.bits() != 64)) {
+    return std::nullopt;
+  }
+
+  PrimType src_elem_ty = ramp->base.ty();
+  if (src_elem_ty == dst_elem_ty ||
+      !src_elem_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
+    return std::nullopt;
+  }
+
+  const auto* lanes_imm = ramp->lanes.as<IntImmObj>();
+  if (!lanes_imm) return std::nullopt;
+  auto lanes_opt = lanes_imm->value.as<int64_t>();
+  if (!lanes_opt || *lanes_opt <= 1) return std::nullopt;
+  int64_t lanes = *lanes_opt;
+
+  ConstIntBound base_bound = analyzer->const_int_bound(ramp->base);
+  ConstIntBound stride_bound = analyzer->const_int_bound(ramp->stride);
+  if (base_bound->min_value == ConstIntBound::kNegInf ||
+      base_bound->max_value == ConstIntBound::kPosInf ||
+      stride_bound->min_value == ConstIntBound::kNegInf ||
+      stride_bound->max_value == ConstIntBound::kPosInf ||
+      base_bound->min_value > base_bound->max_value ||
+      stride_bound->min_value > stride_bound->max_value) {
+    return std::nullopt;
+  }
+
+  ffi::BigInt b_min(base_bound->min_value);
+  ffi::BigInt b_max(base_bound->max_value);
+  ffi::BigInt s_min(stride_bound->min_value);
+  ffi::BigInt s_max(stride_bound->max_value);
+  ffi::BigInt max_step(lanes - 1);
+
+  ffi::BigInt delta_min = s_min * max_step;
+  ffi::BigInt delta_max = s_max * max_step;
+  ffi::BigInt lane_min = delta_min < 0 ? (b_min + delta_min) : b_min;
+  ffi::BigInt lane_max = delta_max > 0 ? (b_max + delta_max) : b_max;
+
+  auto all_fit = [&](const PrimType& ty) {
+    return prim::detail::IsRepresentable(s_min, ty) && prim::detail::IsRepresentable(s_max, ty) &&
+           prim::detail::IsRepresentable(lane_min, ty) &&
+           prim::detail::IsRepresentable(lane_max, ty);
+  };
+  if (!all_fit(src_elem_ty) || !all_fit(dst_elem_ty)) {
+    return std::nullopt;
+  }
+
+  return prim::Ramp(prim::cast(ramp->base, dst_elem_ty, op->loc),
+                    prim::cast(ramp->stride, dst_elem_ty, op->loc), ramp->lanes, op->loc);
+}
+
 }  // namespace
 
 TVM_FFI_STATIC_INIT_BLOCK() { RewriteSimplifierStatsObj::RegisterReflection(); }
@@ -2478,7 +2538,16 @@ UnchangedOr<PrimExpr> RewriteSimplifier::Impl::Mutate_(const prim::CastObj* op,
   PrimExpr ret =
       SimplifierBase::Mutate_(op, inplace_mode).ValueOrUnchanged(ffi::GetRef<PrimExpr>(op));
   op = ret.as<prim::CastObj>();
-  return prim::cast(op->value, ret.ty());
+  PrimExpr folded = prim::cast(op->value, ret.ty(), op->loc);
+  if (const auto* cast_obj = folded.as<prim::CastObj>();
+      cast_obj && cast_obj->value.as<prim::RampObj>()) {
+    RecordAttemptedRewrite();
+    if (auto ramp_folded = TryFoldCastRamp(cast_obj, analyzer_)) {
+      RecordRewrite();
+      return RecursiveRewrite(std::move(*ramp_folded), inplace_mode);
+    }
+  }
+  return folded;
 }
 
 bool RewriteSimplifier::Impl::CanInlineLet(const prim::LetObj* op) {
